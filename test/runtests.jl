@@ -17,7 +17,10 @@ let line = nothing
         if ex isa LineNumberNode
             line = ex
         elseif Meta.isexpr(ex, :macrocall) && ex.args[1] === Symbol("@testset")
-            testsuite[ex.args[3]] = quote
+            # a parametrized `@testset "... $x" for x in ...` is named by its title as written
+            title = ex.args[3]
+            name = title isa String ? title : join(part isa String ? part : "\$$part" for part in title.args)
+            testsuite[name] = quote
                 cd(mktempdir())
                 Core.eval(Main, $(QuoteNode(setup)))
                 Core.eval(Main, $(QuoteNode(Expr(:toplevel, line, ex))))

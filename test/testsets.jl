@@ -1005,6 +1005,981 @@ end
     rm(tmpdir; recursive=true, force=true)
 end
 
+@testset "streaming reduction, chunks" begin
+    layout = Schedulers.checkpoint_layout((; a=zeros(Float32, 10), b=zeros(Float64, 7), c=zeros(Int8, 3)))
+    @test layout == [(Float32, 40), (Float64, 56), (Int8, 3)]
+    for chunkbytes in (1, 3, 8, 20, 1000)
+        chunks = Schedulers.checkpoint_chunks(layout, chunkbytes)
+        nbytes = [chunk.nbytes for chunk in chunks]
+        @test sum(nbytes) == 99
+        @test [chunk.offset for chunk in chunks] == cumsum([0; nbytes[1:end-1]])
+        for chunk in chunks
+            @test chunk.T == layout[chunk.array][1]
+            @test chunk.nbytes % sizeof(chunk.T) == 0
+            @test chunk.arrayoffset + chunk.nbytes <= layout[chunk.array][2]
+        end
+    end
+    @test_throws ErrorException Schedulers.checkpoint_arrays(Dict(1=>2))
+    @test_throws ErrorException Schedulers.checkpoint_arrays([[1.0]])
+end
+
+@testset "streaming reduction, local files" begin
+    tmpdir = mktempdir()
+    zeros_xyz() = (; x=zeros(Float32, 100), y=zeros(Float64, 3, 5), z=zeros(Int32, 7))
+    T = typeof(zeros_xyz())
+    layout = Schedulers.checkpoint_layout(zeros_xyz())
+
+    inputs = [joinpath(tmpdir, "input-$i") for i in 1:3]
+    for (i, input) in enumerate(inputs)
+        x = zeros_xyz()
+        foreach(a->a .= i, Schedulers.checkpoint_arrays(x))
+        Schedulers.save_checkpoint_streaming(identity, input, x, T, 24, 2)
+        @test filesize(input) == sum(last, layout)
+    end
+
+    output = joinpath(tmpdir, "output")
+    Schedulers.reduce_streaming(Schedulers.default_reducer_chunk!, inputs, output, layout, 24, 2)
+    @test !isfile(Schedulers.partial_checkpoint(output))
+    r = Schedulers.load_checkpoint_streaming(zeros_xyz, output, T, 24, 2)
+    @test all(a->all(==(6), a), Schedulers.checkpoint_arrays(r))
+
+    # a retried reduction into memory skips the chunks that are already reduced
+    s = zeros_xyz()
+    done = fill(false, length(Schedulers.checkpoint_chunks(layout, 24)))
+    done[1] = true
+    Schedulers.reduce_into!(Schedulers.default_reducer_chunk!, s, [output], 24, 2; done)
+    @test all(done)
+    @test all(==(0), s.x[1:6]) && all(==(6), s.x[7:end]) && all(==(6), s.y) && all(==(6), s.z)
+
+    # inputs that are not streaming checkpoints of the expected size are rejected, and nothing is written
+    bad, output2 = joinpath(tmpdir, "bad"), joinpath(tmpdir, "output2")
+    write(bad, rand(UInt8, 10))
+    @test_throws ErrorException Schedulers.reduce_streaming(Schedulers.default_reducer_chunk!, [bad, inputs[1]], output2, layout, 24, 2)
+    @test !isfile(output2) && !isfile(Schedulers.partial_checkpoint(output2))
+
+    rm(tmpdir; recursive=true)
+end
+
+# a streaming checkpoint in memory, with hooks that run before each chunk is read or written
+mutable struct MemoryCheckpoint
+    data::Vector{UInt8}
+    onread::Function
+    onwrite::Function
+    committed::Bool
+    aborted::Bool
+    written::Vector{Int} # for each chunk, the copy that wrote it last (chunks are at least a byte, so there are no more chunks than bytes)
+    kept::Vector{Int}    # for each chunk, the copy that the commit kept
+end
+MemoryCheckpoint(data; onread=offset->nothing, onwrite=offset->nothing) = MemoryCheckpoint(data, onread, onwrite, false, false, zeros(Int, length(data)), Int[])
+Base.filesize(c::MemoryCheckpoint) = length(c.data)
+Schedulers.checkpoint_read!(c::MemoryCheckpoint, buffer, offset) = (c.onread(offset); copyto!(buffer, 1, c.data, offset + 1, length(buffer)); nothing)
+Schedulers.checkpoint_write_chunk(c::MemoryCheckpoint, ichunk, nchunks, buffer, offset, copy) = (c.onwrite(offset); copyto!(c.data, offset + 1, buffer, 1, length(buffer)); c.written[ichunk] = copy; nothing)
+Schedulers.checkpoint_commit(c::MemoryCheckpoint, copies) = (c.committed = true; c.kept = collect(copies); nothing)
+Schedulers.checkpoint_abort(c::MemoryCheckpoint) = (c.aborted = true; nothing)
+
+@testset "streaming reduction, later chunks are read while earlier chunks are written" begin
+    depth, chunkbytes, nchunks = 2, 8, 8
+    # every write waits until a chunk past the first `depth` is read, which only happens if reading goes on while chunks are written
+    later_chunk_read = Threads.Atomic{Bool}(false)
+    inputs = [MemoryCheckpoint(fill(UInt8(i), nchunks*chunkbytes); onread=offset->(offset >= depth*chunkbytes && (later_chunk_read[] = true))) for i in 1:3]
+    output = MemoryCheckpoint(zeros(UInt8, nchunks*chunkbytes); onwrite=offset->(timedwait(()->later_chunk_read[], 30) === :ok || error("no chunk was read while chunks were written")))
+    Schedulers.reduce_streaming(Schedulers.default_reducer_chunk!, inputs, output, [(UInt8, nchunks*chunkbytes)], chunkbytes, depth)
+    @test later_chunk_read[]
+    @test output.committed && !output.aborted
+    @test all(==(UInt8(6)), output.data)
+end
+
+@testset "streaming reduction, a failed $stage aborts the output" for stage in ("read", "write")
+    depth, chunkbytes, nchunks = 2, 8, 8
+    inject(offset) = offset == 4*chunkbytes && error("injected $stage failure")
+    inputs = [MemoryCheckpoint(fill(UInt8(i), nchunks*chunkbytes); onread = stage == "read" ? inject : offset->nothing) for i in 1:3]
+    output = MemoryCheckpoint(zeros(UInt8, nchunks*chunkbytes); onwrite = stage == "write" ? inject : offset->nothing)
+    t = Threads.@spawn Schedulers.reduce_streaming(Schedulers.default_reducer_chunk!, inputs, output, [(UInt8, nchunks*chunkbytes)], chunkbytes, depth)
+    @test timedwait(()->istaskdone(t), 30) === :ok # no deadlock
+    @test occursin("injected $stage failure", try fetch(t); "" catch e; sprint(showerror, e) end)
+    @test output.aborted && !output.committed
+end
+
+@testset "pmapreduce, streaming reduction, reduce_fanin=$fanin" for fanin in (2, 3, 4)
+    safe_addprocs(5)
+    @everywhere using Distributed, Schedulers
+    @everywhere function foo_streaming(r, tsk)
+        r.x .+= tsk
+        r.y .+= 2tsk
+        r.z .+= 3tsk
+        nothing
+    end
+
+    tmpdir = mktempdir(;cleanup=false)
+    zeros_xyz() = (; x=zeros(Float32, 100), y=zeros(Float64, 3, 5), z=zeros(Int32, 7))
+    options = SchedulerOptions(;scratch=tmpdir, zeros=zeros_xyz, reduce_streaming=true, reduce_fanin=fanin, reduce_chunkbytes=100, reduce_depth=3)
+    r,tsks = epmapreduce!(zeros_xyz(), options, foo_streaming, 1:40)
+    rmprocs(workers())
+
+    s = sum(1:40)
+    @test all(==(s), r.x)
+    @test all(==(2s), r.y)
+    @test all(==(3s), r.z)
+    @test isempty(readdir(tmpdir)) # no committed or partial checkpoints are left behind
+    rm(tmpdir; recursive=true, force=true)
+end
+
+@testset "pmapreduce, partial reduction, streaming" begin
+    using Distributed, Schedulers
+
+    function foo16s(r, i)
+        r .+= i
+        sleep(2)
+        nothing
+    end
+
+    function my_reduce_trigger_s(eloop, ntasks)
+        if length(complete_tasks(eloop)) - ntasks[] > 30
+            trigger_reduction!(eloop)
+            ntasks[] = length(complete_tasks(eloop))
+        end
+    end
+
+    tmpdir = mktempdir(;cleanup=false)
+    tmpfile = tempname()
+
+    ntasks = Ref(0)
+    options = SchedulerOptions(;maxworkers=10, scratch=tmpdir, reduce_trigger=eloop->my_reduce_trigger_s(eloop, ntasks), save_partial_reduction=input->write(tmpfile, input),
+        reduce_streaming=true, reduce_fanin=3, reduce_chunkbytes=16)
+    r,tsks = epmapreduce!(zeros(10), options, foo16s, 1:60)
+
+    @test r ≈ sum([1:60;]) * ones(10)
+
+    x = read!(tmpfile, zeros(10))
+    @test x[1] >= sum([1:30;])
+    for i in eachindex(x)
+        @test x[i] ≈ x[1]
+    end
+
+    rm(tmpfile)
+    rm(tmpdir; recursive=true, force=true)
+end
+
+@testset "pmapreduce, partial reduction, streaming, snapshot smaller than reduce_fanin" begin
+    using Distributed, Schedulers
+
+    function foo_small_snapshot(r, i)
+        r .+= i
+        sleep(0.5)
+        nothing
+    end
+
+    function trigger_small_snapshot(eloop, ntasks)
+        if length(complete_tasks(eloop)) - ntasks[] >= 4
+            trigger_reduction!(eloop)
+            ntasks[] = length(complete_tasks(eloop))
+        end
+    end
+
+    # with 2 workers, the first snapshot holds 2 checkpoints, fewer than reduce_fanin, and no reducer is running yet
+    tmpdir = mktempdir(;cleanup=false)
+    tmpfile = tempname()
+
+    ntasks = Ref(0)
+    options = SchedulerOptions(;maxworkers=2, scratch=tmpdir, reduce_trigger=eloop->trigger_small_snapshot(eloop, ntasks), save_partial_reduction=input->write(tmpfile, input),
+        reduce_streaming=true, reduce_fanin=3, reduce_chunkbytes=16)
+    t = @async epmapreduce!(zeros(10), options, foo_small_snapshot, 1:20)
+    @test timedwait(()->istaskdone(t), 300.0; pollint=1.0) == :ok # it used to hang
+
+    if istaskdone(t)
+        r,tsks = fetch(t)
+        @test r ≈ sum([1:20;]) * ones(10)
+        @test isfile(tmpfile)
+        rm(tmpfile; force=true)
+    end
+    rm(tmpdir; recursive=true, force=true)
+end
+
+@testset "streaming reduction, a custom reducer! needs a reducer_chunk!" begin
+    myreducer!(x, y) = (x .+= y; nothing)
+    mychunk!(x, y) = (x .+= y; nothing)
+    check(; kwargs...) = Schedulers.check_streaming_reducer(SchedulerOptions(; kwargs...))
+    @test_throws ArgumentError check(; reduce_streaming=true, reducer! = myreducer!)
+    @test check(; reduce_streaming=true, reducer! = myreducer!, reducer_chunk! = mychunk!) === nothing
+    @test check(; reduce_streaming=true, reducer! = myreducer!, reducer_chunk! = Schedulers.default_reducer_chunk!) === nothing
+    @test check(; reduce_streaming=true) === nothing
+    @test check(; reduce_streaming=false, reducer! = myreducer!) === nothing
+
+    # epmapreduce! fails before running anything, and leaves the options as they were
+    tmpdir = mktempdir()
+    options = SchedulerOptions(; scratch=tmpdir, reduce_streaming=true, reducer! = myreducer!)
+    e = try
+        epmapreduce!(zeros(10), options, (r, tsk)->nothing, 1:4)
+        nothing
+    catch e
+        e
+    end
+    @test e isa ArgumentError && occursin("reducer_chunk!", e.msg)
+    @test options.reducer_chunk! === nothing
+    rm(tmpdir; recursive=true, force=true)
+end
+
+@testset "pmapreduce, streaming reduction, custom reducer_chunk!" begin
+    safe_addprocs(5)
+    @everywhere using Distributed, Schedulers
+    @everywhere begin
+        foo_summax(r, tsk) = (r.s .+= tsk; r.m .= max.(r.m, tsk); nothing)
+        # the summed array holds Float32 and the maximum Int32, so reducer_chunk! can tell their chunks apart
+        chunk_summax!(x::AbstractVector{Float32}, y) = (x .+= y; nothing)
+        chunk_summax!(x::AbstractVector{Int32}, y) = (x .= max.(x, y); nothing)
+    end
+
+    tmpdir = mktempdir(;cleanup=false)
+    zeros_summax() = (; s=zeros(Float32, 100), m=zeros(Int32, 100))
+    options = SchedulerOptions(;scratch=tmpdir, zeros=zeros_summax, reducer! = (x, y)->(x.s .+= y.s; x.m .= max.(x.m, y.m); nothing),
+        reducer_chunk! = chunk_summax!, reduce_streaming=true, reduce_fanin=3, reduce_chunkbytes=64)
+    r,tsks = epmapreduce!(zeros_summax(), options, foo_summax, 1:30)
+    rmprocs(workers())
+
+    @test all(==(sum(1:30)), r.s)
+    @test all(==(30), r.m)
+    rm(tmpdir; recursive=true, force=true)
+end
+
+@testset "remote calls return as soon as they finish" begin
+    safe_addprocs(1)
+    @everywhere using Distributed, Schedulers
+    pid = workers()[1]
+    call_wait(f, times=Float64[]) = Schedulers.remotecall_wait_timeout(times, 1, 5.0, nothing, tsk->nothing, tsk->nothing, 0, f, pid)
+    call_fetch() = Schedulers.remotecall_fetch_timeout(60, 1, 1, nothing, tsk->nothing, tsk->nothing, 0, gethostname, pid)
+    call_wait(()->nothing); call_fetch() # compile
+    # the fastest of a few calls, so that an occasional pause (e.g. garbage collection) does not count; waiting with
+    # sleep(1) made every call take at least a second
+    fastest(f) = minimum(_->@elapsed(f()), 1:3)
+
+    @test fastest(()->call_wait(()->nothing)) < 0.5
+    @test fastest(call_fetch) < 0.5
+    # failures are reported right away too
+    @test fastest(()->try call_wait(()->error("expected error")) catch end) < 0.5
+    # and timeouts still apply: the limit here is 5 times the median of the earlier times, 1 second
+    t = @elapsed @test_throws Schedulers.TimeoutException call_wait(()->sleep(5), [0.2, 0.2])
+    @test 1 <= t < 3
+    # fast calls are timed as taking a second, and others are timed in whole seconds, rounded up, as when calls were
+    # polled once a second, so that timeouts based on them stay as they were
+    times = Float64[]
+    call_wait(()->nothing, times)
+    call_wait(()->sleep(1.2), times)
+    @test times == [1.0, 2.0]
+    rmprocs(workers())
+end
+
+@testset "streaming reduction, group sizes" begin
+    # a full group, or the remaining checkpoints once no more can arrive
+    @test Schedulers.reduce_group_size(7, 5, true) == 5
+    @test Schedulers.reduce_group_size(5, 5, false) == 5
+    @test Schedulers.reduce_group_size(4, 5, true) == 0
+    @test Schedulers.reduce_group_size(4, 5, false) == 4
+    @test Schedulers.reduce_group_size(1, 5, false) == 0
+    # with a fan-in of 2, any two checkpoints are a full group, as before
+    @test Schedulers.reduce_group_size(2, 2, true) == 2
+end
+
+@testset "pmapreduce, streaming reduction, merges take full groups" begin
+    safe_addprocs(10)
+    @everywhere using Distributed, Schedulers
+    # tasks that take a while, so that workers that start late get tasks too, and there are checkpoints to merge
+    @everywhere foo_groups(r, tsk) = (r .+= tsk; sleep(0.5); nothing)
+
+    tmpdir = mktempdir(;cleanup=false)
+    fanin = 3
+    options = SchedulerOptions(;scratch=tmpdir, reduce_streaming=true, reduce_fanin=fanin, reduce_chunkbytes=64)
+    # catch_exceptions=true, as with the default loggers, so that a failure to build a debug message can not change the run
+    logger = Test.TestLogger(; min_level=Logging.Debug, catch_exceptions=true)
+    r,tsks = with_logger(logger) do
+        epmapreduce!(zeros(Float32, 100), options, foo_groups, 1:40)
+    end
+    rmprocs(workers())
+
+    ninputs = [parse(Int, m.captures[1]) for m in (match(r"^reducing into checkpoint3, pid=\d+, from (\d+) checkpoints", string(l.message)) for l in logger.logs) if m !== nothing]
+    ncheckpoints = 1 + sum(k->k - 1, ninputs; init=0)
+    @test all(==(sum(1:40)), r)
+    @test !isempty(ninputs)
+    @test length(ninputs) == cld(ncheckpoints - 1, fanin - 1) # as few merges as possible
+    @test all(==(fanin), ninputs[1:end-1])                    # only the last merge may take fewer checkpoints
+    rm(tmpdir; recursive=true, force=true)
+end
+
+@testset "streaming reduction, parts of a merge" begin
+    # parts are contiguous ranges of chunks, that together hold all of the chunks, none empty
+    for layout in ([(Float32, 400)], [(Int8, 3), (Float64, 800), (Float32, 4)]), chunkbytes in (8, 64)
+        chunks = Schedulers.checkpoint_chunks(layout, chunkbytes)
+        for nparts in 1:length(chunks)
+            ranges = Schedulers.part_ranges(chunks, nparts)
+            @test vcat(collect.(ranges)...) == collect(eachindex(chunks))
+            @test all(!isempty, ranges)
+            @test all(part->Schedulers.part_chunks(chunks, part, nparts) == ranges[part], 1:nparts)
+        end
+    end
+    # of about the same size
+    chunks = Schedulers.checkpoint_chunks([(Float32, 4000)], 64)
+    sizes = [sum(ichunk->chunks[ichunk].nbytes, ichunks) for ichunks in Schedulers.part_ranges(chunks, 7)]
+    @test maximum(sizes) - minimum(sizes) <= 64
+    @test_throws ArgumentError Schedulers.part_ranges(chunks, length(chunks) + 1)
+    @test_throws ArgumentError Schedulers.part_ranges(chunks, 0)
+
+    # the number of parts is bounded by the part size, and by the number of chunks
+    chunks = Schedulers.checkpoint_chunks([(Float32, 400)], 64)
+    @test Schedulers.max_merge_parts(chunks, typemax(Int)) == 1
+    @test Schedulers.max_merge_parts(chunks, 1000) == 1
+    @test Schedulers.max_merge_parts(chunks, 128) == 3
+    @test Schedulers.max_merge_parts(chunks, 1) == length(chunks)
+
+    # parts, run at once and in any order, write all of the merged checkpoint, and leave committing it to the caller
+    depth, chunkbytes, nchunks, nparts = 2, 8, 9, 4
+    layout = [(UInt8, nchunks*chunkbytes)]
+    inputs = [MemoryCheckpoint(fill(UInt8(i), nchunks*chunkbytes)) for i in 1:3]
+    output = MemoryCheckpoint(zeros(UInt8, nchunks*chunkbytes))
+    @sync for part in nparts:-1:1
+        Threads.@spawn Schedulers.reduce_streaming_part(Schedulers.default_reducer_chunk!, inputs, output, layout, chunkbytes, depth, part, nparts)
+    end
+    @test all(==(UInt8(6)), output.data)
+    @test !output.committed && !output.aborted
+
+    # a failed part throws, and leaves aborting the output to the caller too, since other parts may still write to it
+    inputs[2].onread = offset->offset >= 4*chunkbytes && error("injected read failure")
+    output = MemoryCheckpoint(zeros(UInt8, nchunks*chunkbytes))
+    @test_throws Exception Schedulers.reduce_streaming_part(Schedulers.default_reducer_chunk!, inputs, output, layout, chunkbytes, depth, nparts, nparts)
+    @test !output.committed && !output.aborted
+
+    # local files: the merged checkpoint appears once it is committed
+    tmpdir = mktempdir()
+    zeros_xyz() = (; x=zeros(Float32, 100), y=zeros(Float64, 3, 5), z=zeros(Int32, 7))
+    T = typeof(zeros_xyz())
+    layout = Schedulers.checkpoint_layout(zeros_xyz())
+    files = [joinpath(tmpdir, "input-$i") for i in 1:3]
+    for (i, file) in enumerate(files)
+        x = zeros_xyz()
+        foreach(a->a .= i, Schedulers.checkpoint_arrays(x))
+        Schedulers.save_checkpoint_streaming(identity, file, x, T, 24, 2)
+    end
+    merged = joinpath(tmpdir, "merged")
+    for part in 3:-1:1
+        Schedulers.reduce_streaming_part(Schedulers.default_reducer_chunk!, files, merged, layout, 24, 2, part, 3)
+    end
+    @test !isfile(merged)
+    Schedulers.checkpoint_commit(merged, fill(1, length(Schedulers.checkpoint_chunks(layout, 24))))
+    r = Schedulers.load_checkpoint_streaming(zeros_xyz, merged, T, 24, 2)
+    @test all(a->all(==(6), a), Schedulers.checkpoint_arrays(r))
+    rm(tmpdir; recursive=true)
+end
+
+@testset "streaming reduction, timeouts of parts of a merge" begin
+    # a part of a merge times out like a whole merge, however small its share of the merge
+    times = [300.0; fill(30.0, 20)]
+    @test Schedulers.maximum_task_time(Schedulers.PartTimes(times), 10, 5) == Schedulers.maximum_task_time(times, 10, 5) == 150.0
+    # and its time is not recorded with those of whole merges
+    push!(Schedulers.PartTimes(times), 3.0)
+    @test length(times) == 21
+end
+
+@testset "streaming reduction, number of parts of a merge" begin
+    safe_addprocs(3)
+    # earlier tests can leave workers behind, so only these three count as initialized
+    pids = workers()[1:3]
+    eloop = Schedulers.ElasticLoop(String, 1:0, SchedulerOptions(; reduce_streaming=true, reduce_fanin=3); isreduce=true)
+    # the workers are up and idle, and 1000 and 1001 were removed since they were initialized
+    union!(eloop.initialized_pids, pids, [1000, 1001])
+    @test Schedulers.merge_parts(eloop, 10, 0) == 3 # one part for this merge's reducer, and one for each other idle worker
+    @test Schedulers.merge_parts(eloop, 2, 0) == 2  # at most maxparts
+    @test Schedulers.merge_parts(eloop, 1, 0) == 1
+    @test Schedulers.merge_parts(eloop, 10, 1) == 2 # a worker is left for another group of checkpoints that waits
+    eloop.reduce_busy = 1
+    @test Schedulers.merge_parts(eloop, 10, 0) == 2 # a worker is busy reducing
+    eloop.reduce_busy = 0
+    push!(eloop.reduce_parts, Schedulers.MergeCopy(Schedulers.Merge(["a", "b"], "c"), 2))
+    @test Schedulers.merge_parts(eloop, 10, 0) == 2 # a part of another merge waits for a worker
+    empty!(eloop.reduce_parts)
+    push!(eloop.used_pids_map, pids[1])
+    @test Schedulers.merge_parts(eloop, 10, 0) == 2 # a worker maps
+    push!(eloop.removed_pids, pids[2])
+    @test Schedulers.merge_parts(eloop, 10, 0) == 1 # a worker is being removed
+    push!(eloop.tsk_pool_todo, 1)
+    @test Schedulers.merge_parts(eloop, 10, 0) == 1 # map tasks come first
+    # maxreduceworkers bounds the workers that reduce at once
+    eloop = Schedulers.ElasticLoop(String, 1:0, SchedulerOptions(; reduce_streaming=true, maxreduceworkers=2); isreduce=true)
+    union!(eloop.initialized_pids, pids)
+    @test Schedulers.merge_parts(eloop, 10, 0) == 2
+    rmprocs(workers())
+end
+
+@testset "pmapreduce, streaming reduction, merges split into parts" begin
+    safe_addprocs(8)
+    @everywhere using Distributed, Schedulers
+    # tasks that take a while, so that every worker runs one, and there are checkpoints to merge
+    @everywhere foo_parts(r, tsk) = (r .+= tsk; sleep(2); nothing)
+
+    tmpdir = mktempdir(;cleanup=false)
+    function run_parts(; kwargs...)
+        options = SchedulerOptions(;scratch=tmpdir, reduce_streaming=true, reduce_fanin=3, reduce_chunkbytes=64, reduce_partbytes=128, kwargs...)
+        logger = Test.TestLogger(; min_level=Logging.Debug, catch_exceptions=true)
+        r,tsks = with_logger(logger) do
+            epmapreduce!(zeros(Float32, 100), options, foo_parts, 1:8)
+        end
+        r, [string(l.message) for l in logger.logs]
+    end
+
+    # with as many workers as tasks, workers are idle when merges start, so merges are split
+    r, msgs = run_parts()
+    nsplit = count(m->startswith(m, "splitting the merge"), msgs)
+    pids = unique(parse(Int, match(r"pid=(\d+)", m).captures[1]) for m in msgs if startswith(m, "reducing part"))
+    @test all(==(sum(1:8)), r)
+    @test count(m->startswith(m, "reducing from"), msgs) > 0                    # there were merges
+    @test nsplit > 0
+    @test count(m->startswith(m, "pushed merged checkpoint3 from"), msgs) == nsplit # every split merge was committed
+    @test length(pids) > 1                                                         # by several workers
+    @test isempty(readdir(tmpdir))
+
+    # merges are not split beyond maxreduceworkers
+    r, msgs = run_parts(; maxreduceworkers=1)
+    @test all(==(sum(1:8)), r)
+    @test !any(m->startswith(m, "splitting the merge"), msgs)
+    @test isempty(readdir(tmpdir))
+
+    rmprocs(workers())
+    rm(tmpdir; recursive=true, force=true)
+end
+
+@testset "pmapreduce, streaming reduction, a failed part of a merge" begin
+    safe_addprocs(6)
+    @everywhere using Distributed, Schedulers
+    failfile = tempname()
+    touch(failfile)
+    @everywhere failfile = $failfile
+    @everywhere begin
+        foo_failed_part(r, tsk) = (r .+= tsk; sleep(2); nothing)
+        # the first chunk to be reduced fails, on whichever worker reduces it
+        function flaky_chunk!(x, y)
+            isfile(failfile) && (try rm(failfile); true catch; false end) && error("injected failure")
+            x .+= y
+            nothing
+        end
+    end
+
+    tmpdir = mktempdir(;cleanup=false)
+    options = SchedulerOptions(;scratch=tmpdir, reduce_streaming=true, reduce_fanin=3, reduce_chunkbytes=64, reduce_partbytes=128, reducer_chunk! = flaky_chunk!)
+    logger = Test.TestLogger(; min_level=Logging.Debug, catch_exceptions=true)
+    r,tsks = with_logger(logger) do
+        epmapreduce!(zeros(Float32, 100), options, foo_failed_part, 1:6)
+    end
+    rmprocs(workers())
+    msgs = [string(l.message) for l in logger.logs]
+
+    @test !isfile(failfile)                                                    # the failure was injected
+    @test any(m->occursin("caught exception during part", m), msgs)            # into a part of a split merge
+    @test all(==(sum(1:6)), r)                                                 # which was done again
+    @test isempty(readdir(tmpdir))                                             # and its partial output removed
+    rm(tmpdir; recursive=true, force=true)
+end
+
+@testset "pmapreduce, partial reduction, streaming, merges split into parts" begin
+    using Distributed, Schedulers
+
+    function foo_split_trigger(r, i)
+        r .+= i
+        sleep(2)
+        nothing
+    end
+
+    function trigger_split(eloop, ntasks)
+        if length(complete_tasks(eloop)) - ntasks[] >= 10
+            trigger_reduction!(eloop)
+            ntasks[] = length(complete_tasks(eloop))
+        end
+    end
+
+    # by the first trigger, all tasks have started, so workers are idle, and the merges of the snapshot can be split
+    tmpdir = mktempdir(;cleanup=false)
+    tmpfile = tempname()
+
+    ntasks = Ref(0)
+    options = SchedulerOptions(;maxworkers=10, scratch=tmpdir, reduce_trigger=eloop->trigger_split(eloop, ntasks), save_partial_reduction=input->write(tmpfile, input),
+        reduce_streaming=true, reduce_fanin=3, reduce_chunkbytes=16, reduce_partbytes=16)
+    t = @async epmapreduce!(zeros(10), options, foo_split_trigger, 1:20)
+    @test timedwait(()->istaskdone(t), 300.0; pollint=1.0) == :ok
+
+    if istaskdone(t)
+        r,tsks = fetch(t)
+        @test r ≈ sum([1:20;]) * ones(10)
+        x = read!(tmpfile, zeros(10))
+        @test x[1] >= sum([1:10;])
+        @test all(≈(x[1]), x)
+        rm(tmpfile; force=true)
+    end
+    rm(tmpdir; recursive=true, force=true)
+end
+
+@testset "streaming reduction, copies of the chunks of a merge" begin
+    # block ids: of the same length for every chunk and copy, and valid base64 strings (letters and digits, a multiple of 4 long)
+    ids = [Schedulers.chunk_blockid(ichunk, copy) for ichunk in (1, 2, 50_000), copy in (1, 2, 999)]
+    @test allunique(ids)
+    @test all(id->occursin(r"^[A-Za-z0-9]{16}$", id), ids)
+    @test_throws ArgumentError Schedulers.chunk_blockid(0, 1)
+    @test_throws ArgumentError Schedulers.chunk_blockid(1, 0)
+
+    # a copy writes its chunks as that copy, and the commit keeps the copies it is told to
+    depth, chunkbytes, nchunks, nparts = 2, 8, 9, 3
+    layout = [(UInt8, nchunks*chunkbytes)]
+    chunks = Schedulers.checkpoint_chunks(layout, chunkbytes)
+    inputs = [MemoryCheckpoint(fill(UInt8(i), nchunks*chunkbytes)) for i in 1:3]
+    output = MemoryCheckpoint(zeros(UInt8, nchunks*chunkbytes))
+    @test Schedulers.reduce_streaming_part(Schedulers.default_reducer_chunk!, inputs, output, layout, chunkbytes, depth, 2, nparts; copy=7) == :done
+    ichunks = Schedulers.part_chunks(chunks, 2, nparts)
+    @test all(==(7), output.written[ichunks])
+    @test all(==(0), output.written[setdiff(1:nchunks, ichunks)])
+
+    # a copy stops once it is cancelled, here while it reads its first chunk
+    id = Schedulers.next_copy_id()
+    inputs[1].onread = offset->Schedulers.cancel_copy(id)
+    output = MemoryCheckpoint(zeros(UInt8, nchunks*chunkbytes))
+    @test Schedulers.reduce_streaming_part(Schedulers.default_reducer_chunk!, inputs, output, layout, chunkbytes, depth, 1, 1; copy=2, id) == :cancelled
+    @test count(!=(0), output.written) < nchunks
+    @test !haskey(Schedulers.COPIES, id) # the copy is forgotten once it returns
+
+    # a cancel can reach the worker before its copy starts: the copy then starts cancelled, and writes nothing
+    id = Schedulers.next_copy_id()
+    Schedulers.cancel_copy(id)
+    inputs[1].onread = offset->nothing
+    output = MemoryCheckpoint(zeros(UInt8, nchunks*chunkbytes))
+    @test Schedulers.reduce_streaming_part(Schedulers.default_reducer_chunk!, inputs, output, layout, chunkbytes, depth, 1, 1; copy=3, id) == :cancelled
+    @test all(==(0), output.written)
+    @test !haskey(Schedulers.COPIES, id) && !haskey(Schedulers.CANCELLED_BEFORE_START, id) # and the cancel is used up
+    # cancels of copies that never start, or that already stopped, are forgotten after an hour
+    Schedulers.CANCELLED_BEFORE_START[id] = time() - 7200
+    late = Schedulers.next_copy_id()
+    Schedulers.cancel_copy(late)
+    @test !haskey(Schedulers.CANCELLED_BEFORE_START, id) && haskey(Schedulers.CANCELLED_BEFORE_START, late)
+    delete!(Schedulers.CANCELLED_BEFORE_START, late)
+
+    # local files: copies of a part write the same bytes to the same partial file, and chunks that a copy that lost writes
+    # after the commit are discarded
+    tmpdir = mktempdir()
+    zeros_xyz() = (; x=zeros(Float32, 100), y=zeros(Float64, 3, 5), z=zeros(Int32, 7))
+    T = typeof(zeros_xyz())
+    layout = Schedulers.checkpoint_layout(zeros_xyz())
+    files = [joinpath(tmpdir, "input-$i") for i in 1:3]
+    for (i, file) in enumerate(files)
+        x = zeros_xyz()
+        foreach(a->a .= i, Schedulers.checkpoint_arrays(x))
+        Schedulers.save_checkpoint_streaming(identity, file, x, T, 24, 2)
+    end
+    merged = joinpath(tmpdir, "merged")
+    @sync for part in 1:3, copy in 1:2
+        Threads.@spawn Schedulers.reduce_streaming_part(Schedulers.default_reducer_chunk!, files, merged, layout, 24, 2, part, 3; copy=2part + copy)
+    end
+    nchunks = length(Schedulers.checkpoint_chunks(layout, 24))
+    Schedulers.checkpoint_commit(merged, fill(3, nchunks))
+    r = Schedulers.load_checkpoint_streaming(zeros_xyz, merged, T, 24, 2)
+    @test all(a->all(==(6), a), Schedulers.checkpoint_arrays(r))
+    Schedulers.reduce_streaming_part(Schedulers.default_reducer_chunk!, files, merged, layout, 24, 2, 1, 3; copy=9)
+    @test isfile(Schedulers.partial_checkpoint(merged))
+    Schedulers.checkpoint_abort(merged)
+    @test !isfile(Schedulers.partial_checkpoint(merged)) && isfile(merged)
+    rm(tmpdir; recursive=true)
+end
+
+@testset "streaming reduction, a cancel that reaches the worker before its copy" begin
+    safe_addprocs(1)
+    @everywhere using Distributed, Schedulers
+    pid = workers()[1]
+    tmpdir = mktempdir()
+    layout = [(Float32, 2^20)]
+    files = [joinpath(tmpdir, "input-$i") for i in 1:3]
+    for (i, file) in enumerate(files)
+        Schedulers.save_checkpoint_streaming(identity, file, fill(Float32(i), 2^18), Vector{Float32}, 2^16, 2)
+    end
+    # the master sends the cancel first, as when another copy of the part finishes while this one is being started
+    for copy in 1:5
+        id = Schedulers.next_copy_id()
+        remote_do(Schedulers.cancel_copy, pid, id)
+        output = joinpath(tmpdir, "output-$copy")
+        @test remotecall_fetch(Schedulers.reduce_streaming_part, pid, Schedulers.default_reducer_chunk!, files, output, layout, 2^16, 2, 1, 1; copy, id) == :cancelled
+        @test !isfile(Schedulers.partial_checkpoint(output)) # it wrote nothing
+    end
+    rmprocs(workers())
+    rm(tmpdir; recursive=true)
+end
+
+@testset "streaming reduction, spare work" begin
+    eloop = Schedulers.ElasticLoop(String, 1:1, SchedulerOptions(; reduce_streaming=true, reduce_resplit=true); isreduce=true)
+    eloop.reduce_maxparts = 4
+    merge = Schedulers.Merge(["a", "b"], "c")
+    push!(eloop.reduce_whole, merge)
+    push!(eloop.reduce_spares, Schedulers.MergeCopy(Schedulers.Merge(["d", "e"], "f"), 1))
+    # spare work waits for the map to be done
+    @test !Schedulers.spare_work_allowed(eloop)
+    @test Schedulers.reduce_spare_work(eloop) == 0
+    empty!(eloop.tsk_pool_todo)
+    @test Schedulers.spare_work_allowed(eloop)
+    # a merge that runs whole is worth splitting while what is left of it takes more than twice as long as a part
+    @test Schedulers.resplit_worthwhile(eloop, merge) # until a whole merge finished, it is
+    push!(eloop.reduce_times_whole, 30.0)
+    push!(eloop.reduce_times_part, 3.0)
+    merge.tic = time() - 10
+    @test Schedulers.resplit_worthwhile(eloop, merge)
+    @test Schedulers.reduce_spare_work(eloop) == 1 + 4 # the queued extra copy, and up to `reduce_maxparts` parts of the merge
+    merge.tic = time() - 25
+    @test !Schedulers.resplit_worthwhile(eloop, merge)
+    @test Schedulers.reduce_spare_work(eloop) == 1
+    eloop.reduce_resplit = false
+    merge.tic = time() - 10
+    @test Schedulers.reduce_spare_work(eloop) == 1
+end
+
+@testset "pmapreduce, streaming reduction, copies of parts" begin
+    safe_addprocs(8)
+    @everywhere using Distributed, Schedulers
+    slowpid = workers()[1]
+    @everywhere slowpid = $slowpid
+    @everywhere begin
+        foo_copies(r, tsk) = (r .+= tsk; sleep(2); nothing)
+        # the copies that run on `slowpid` are slow
+        chunk_slow!(x, y) = (myid() == slowpid && sleep(0.5); x .+= y; nothing)
+    end
+
+    tmpdir = mktempdir(;cleanup=false)
+    options = SchedulerOptions(;scratch=tmpdir, reduce_streaming=true, reduce_fanin=3, reduce_chunkbytes=64, reduce_partbytes=128, reduce_partcopies=2, reducer_chunk! = chunk_slow!)
+    logger = Test.TestLogger(; min_level=Logging.Debug, catch_exceptions=true)
+    r,tsks = with_logger(logger) do
+        epmapreduce!(zeros(Float32, 200), options, foo_copies, 1:8)
+    end
+    rmprocs(workers())
+    msgs = [string(l.message) for l in logger.logs]
+
+    nstarted = count(m->startswith(m, "splitting the merge") || startswith(m, "reducing into checkpoint3"), msgs)
+    ncommitted = count(m->startswith(m, "pushed merged checkpoint3") || startswith(m, "pushed reduced checkpoint3"), msgs)
+    @test all(==(sum(1:8)), r)
+    @test nstarted == ncommitted                                       # every merge that started was committed: none was done again
+    @test any(m->occursin(r"^copy \d+ of part \d+ of \d+ into checkpoint3 lost", m), msgs) # extra copies ran, and lost
+    @test !any(m->occursin("caught exception", m), msgs)
+    @test isempty(readdir(tmpdir))                                     # copies that lost left nothing behind
+    rm(tmpdir; recursive=true, force=true)
+end
+
+@testset "pmapreduce, streaming reduction, a failed copy of a part" begin
+    safe_addprocs(6)
+    @everywhere using Distributed, Schedulers
+    failfile = tempname()
+    touch(failfile)
+    @everywhere failfile = $failfile
+    @everywhere begin
+        foo_failed_copy(r, tsk) = (r .+= tsk; sleep(2); nothing)
+        # the first chunk to be reduced fails, on whichever worker reduces it
+        function flaky_copy_chunk!(x, y)
+            isfile(failfile) && (try rm(failfile); true catch; false end) && error("injected failure")
+            x .+= y
+            nothing
+        end
+    end
+
+    tmpdir = mktempdir(;cleanup=false)
+    options = SchedulerOptions(;scratch=tmpdir, reduce_streaming=true, reduce_fanin=3, reduce_chunkbytes=64, reduce_partbytes=128, reduce_partcopies=2, reducer_chunk! = flaky_copy_chunk!)
+    logger = Test.TestLogger(; min_level=Logging.Debug, catch_exceptions=true)
+    r,tsks = with_logger(logger) do
+        epmapreduce!(zeros(Float32, 100), options, foo_failed_copy, 1:6)
+    end
+    rmprocs(workers())
+    msgs = [string(l.message) for l in logger.logs]
+
+    nstarted = count(m->startswith(m, "splitting the merge") || startswith(m, "reducing into checkpoint3"), msgs)
+    ncommitted = count(m->startswith(m, "pushed merged checkpoint3") || startswith(m, "pushed reduced checkpoint3"), msgs)
+    # a copy of a part that fails, or that fails after another copy of its part finished (and so lost)
+    part_failed = any(m->occursin("caught exception during part", m) || occursin(r"^copy \d+ of part \d+ of \d+ into checkpoint3 lost, pid=\d+, failed", m), msgs)
+    @test !isfile(failfile)   # the failure was injected
+    @test all(==(sum(1:6)), r)
+    if part_failed
+        @test nstarted == ncommitted # another copy of the part did it, so no merge was done again
+    else
+        # the failure hit a merge that ran whole, as when no other worker was idle as it started: it is done again
+        @test any(m->occursin("caught exception during reduce", m), msgs) && nstarted == ncommitted + 1
+    end
+    @test isempty(readdir(tmpdir))
+    rm(tmpdir; recursive=true, force=true)
+end
+
+@testset "pmapreduce, streaming reduction, splitting a merge that runs whole" begin
+    safe_addprocs(5)
+    @everywhere using Distributed, Schedulers
+    @everywhere begin
+        foo_resplit(r, tsk) = (r .+= tsk; sleep(tsk <= 2 ? 0.2 : 2); nothing)
+        # slow enough that the first merge, which runs whole, still runs once the map is done
+        chunk_resplit!(x, y) = (sleep(1); x .+= y; nothing)
+    end
+
+    # one reducer at a time while the map runs, so that the first merge runs whole, and more once it is done, so that the merge can be split
+    maxreduce = Ref(1)
+    tmpdir = mktempdir(;cleanup=false)
+    options = SchedulerOptions(;scratch=tmpdir, reduce_streaming=true, reduce_fanin=2, reduce_chunkbytes=32, reduce_partbytes=200, reduce_resplit=true,
+        reducer_chunk! = chunk_resplit!, maxreduceworkers = ()->maxreduce[], reduce_trigger = eloop->(Schedulers.spare_work_allowed(eloop) && (maxreduce[] = 10)))
+    logger = Test.TestLogger(; min_level=Logging.Debug, catch_exceptions=true)
+    r,tsks = with_logger(logger) do
+        epmapreduce!(zeros(Float32, 200), options, foo_resplit, 1:3)
+    end
+    rmprocs(workers())
+    msgs = [string(l.message) for l in logger.logs]
+
+    @test all(==(sum(1:3)), r)
+    @test any(m->startswith(m, "also splitting the running merge"), msgs)
+    @test any(m->occursin(r"^copy \d+ of (the whole merge|part \d+ of \d+) into checkpoint3 lost", m), msgs) # the whole run, or the parts, lost
+    @test isempty(readdir(tmpdir))
+    rm(tmpdir; recursive=true, force=true)
+end
+
+@testset "pmapreduce, partial reduction, streaming, copies of parts" begin
+    using Distributed, Schedulers
+
+    function foo_copies_trigger(r, i)
+        r .+= i
+        sleep(2)
+        nothing
+    end
+
+    function trigger_copies(eloop, ntasks)
+        if length(complete_tasks(eloop)) - ntasks[] >= 10
+            trigger_reduction!(eloop)
+            ntasks[] = length(complete_tasks(eloop))
+        end
+    end
+
+    tmpdir = mktempdir(;cleanup=false)
+    tmpfile = tempname()
+
+    ntasks = Ref(0)
+    options = SchedulerOptions(;maxworkers=10, scratch=tmpdir, reduce_trigger=eloop->trigger_copies(eloop, ntasks), save_partial_reduction=input->write(tmpfile, input),
+        reduce_streaming=true, reduce_fanin=3, reduce_chunkbytes=16, reduce_partbytes=16, reduce_partcopies=2, reduce_resplit=true)
+    t = @async epmapreduce!(zeros(10), options, foo_copies_trigger, 1:20)
+    @test timedwait(()->istaskdone(t), 300.0; pollint=1.0) == :ok
+
+    if istaskdone(t)
+        r,tsks = fetch(t)
+        @test r ≈ sum([1:20;]) * ones(10)
+        x = read!(tmpfile, zeros(10))
+        @test x[1] >= sum([1:10;])
+        @test all(≈(x[1]), x)
+        rm(tmpfile; force=true)
+    end
+    @test isempty(readdir(tmpdir))
+    rm(tmpdir; recursive=true, force=true)
+end
+
+@testset "pmapreduce, a worker that is being removed gets no more work" begin
+    safe_addprocs(4)
+    @everywhere using Distributed, Schedulers
+    badpid = workers()[1]
+    @everywhere function foo_removed(r, tsk, badpid)
+        if myid() == badpid
+            # hold up the removal of this worker, as while other workers join the cluster: rmprocs waits for this lock
+            remotecall_fetch(1) do
+                @async begin
+                    lock(Distributed.worker_lock)
+                    try
+                        sleep(5)
+                    finally
+                        unlock(Distributed.worker_lock)
+                    end
+                end
+                nothing
+            end
+            error("this worker is bad")
+        end
+        r .+= tsk
+        sleep(1)
+        nothing
+    end
+
+    tmpdir = mktempdir(;cleanup=false)
+    options = SchedulerOptions(;scratch=tmpdir, reduce_streaming=true, reduce_fanin=3, reduce_chunkbytes=64, reduce_partbytes=128)
+    logger = Test.TestLogger(; min_level=Logging.Debug, catch_exceptions=true)
+    r,tsks = with_logger(logger) do
+        epmapreduce!(zeros(Float32, 100), options, foo_removed, 1:12, badpid)
+    end
+    msgs = [string(l.message) for l in logger.logs]
+
+    @test all(==(sum(1:12)), r)
+    # the bad worker mapped once, failed, and got no more tasks, merges or parts while it was removed
+    @test count(==("map, pid=$badpid"), msgs) == 1
+    @test count(==("reduce, pid=$badpid"), msgs) == 0
+    @test badpid ∉ workers()
+    rmprocs(workers())
+    rm(tmpdir; recursive=true, force=true)
+end
+
+@testset "pmapreduce, a worker that does not answer its lookup does not hold up the end" begin
+    safe_addprocs(4)
+    @everywhere using Distributed, Schedulers
+    slowpid = workers()[1]
+    @everywhere slowpid = $slowpid
+    @everywhere begin
+        lookups_slow = Ref(0)
+        # the first lookup of `slowpid`, as it starts to map, hangs, as for a worker that does not respond
+        gethostname_slow() = (myid() == slowpid && (lookups_slow[] += 1) == 1 && sleep(50); gethostname())
+        foo_lookup(r, tsk) = (r .+= tsk; sleep(1); nothing)
+    end
+
+    tmpdir = mktempdir(;cleanup=false)
+    options = SchedulerOptions(;scratch=tmpdir, gethostname=gethostname_slow, reduce_streaming=true, reduce_fanin=3, reduce_chunkbytes=64)
+    elapsed = @elapsed r,tsks = epmapreduce!(zeros(Float32, 100), options, foo_lookup, 1:12)
+
+    @test all(==(sum(1:12)), r)
+    @test elapsed < 40         # the lookup is given up once there are no tasks left, without waiting it out
+    @test slowpid ∈ workers()  # and the worker is not taken to be bad
+    rmprocs(workers())
+    rm(tmpdir; recursive=true, force=true)
+end
+
+@testset "removing a checkpoint does not time out in less than a minute" begin
+    # removing a checkpoint usually takes a fraction of a second, which is timed as a second
+    times = [300.0; fill(1.0, 20)]
+    @test Schedulers.maximum_task_time(times, 10, 5) == 5.0
+    @test Schedulers.maximum_task_time(Schedulers.TimesAtLeast(times, 60.0, 5.0), 10, 5) == 60.0
+    # longer usual times still give longer timeouts
+    @test Schedulers.maximum_task_time(Schedulers.TimesAtLeast([300.0; fill(20.0, 20)], 60.0, 5.0), 10, 5) == 100.0
+    # and times are recorded as they are
+    t = Schedulers.TimesAtLeast(Float64[], 60.0, 5.0)
+    push!(t, 2.0)
+    @test t.times == [2.0]
+
+    # a call that takes longer than a few seconds, but less than a minute, does not time out
+    safe_addprocs(1)
+    @everywhere using Distributed, Schedulers
+    @everywhere sleep_rm(seconds) = (sleep(seconds); nothing)
+    @test Schedulers.remotecall_wait_timeout(Schedulers.TimesAtLeast([300.0; fill(1.0, 20)], 60.0, 5.0), 10, 5.0, nothing, tsk->nothing, tsk->nothing, 0, sleep_rm, workers()[1], 7) === nothing
+    rmprocs(workers())
+end
+
+@testset "pmapreduce, assigning the result to a global at the top level of a script" begin
+    safe_addprocs(2)
+    @everywhere using Distributed, Schedulers
+    @everywhere foo_toplevel(r, tsk) = (r .+= tsk; nothing)
+
+    # since Julia 1.12, the global is declared, but not assigned, while epmapreduce! runs, and starting the workers copies the globals of Main to them
+    tmpdir = mktempdir(;cleanup=false)
+    options = SchedulerOptions(;scratch=tmpdir)
+    t = @async Core.eval(Main, :(schedulers_test_result = epmapreduce!(zeros(10), $options, foo_toplevel, 1:4)))
+    @test timedwait(()->istaskdone(t), 120.0; pollint=1.0) == :ok # the workers start, instead of failing to
+    if istaskdone(t)
+        @test !istaskfailed(t)
+        @test Main.schedulers_test_result[1] ≈ sum(1:4) * ones(10)
+    end
+    rmprocs(workers())
+    rm(tmpdir; recursive=true, force=true)
+end
+
+@testset "pmapreduce, making the local result of a new worker is not part of the time of its first task" begin
+    safe_addprocs(1)
+    @everywhere using Distributed, Schedulers
+    @everywhere begin
+        # allocating a large local result can take longer than the timeout of a task
+        zeros_slow() = (sleep(6); zeros(Float32, 10))
+        foo_quick(r, tsk) = (r .+= tsk; sleep(0.5); nothing)
+    end
+
+    tmpdir = mktempdir(;cleanup=false)
+    ndone = Ref(0)
+    count_done(t) = (get(t["trials"][end], "status", "") == "succeeded" && (ndone[] += 1); nothing)
+    # a second worker joins once tasks time out after 5 times their median time, of a second
+    options = SchedulerOptions(;scratch=tmpdir, zeros=zeros_slow, journal_task_callback=count_done, maxworkers=()->ndone[] >= 20 ? 2 : 1)
+    logger = Test.TestLogger(; min_level=Logging.Info, catch_exceptions=true)
+    r,tsks = with_logger(logger) do
+        epmapreduce!(zeros(Float32, 10), options, foo_quick, 1:60)
+    end
+    msgs = [string(l.message) for l in logger.logs]
+    taskpids = unique(m[1] for m in filter(!isnothing, match.(r"^running task \d+ on process (\d+)", msgs)))
+
+    @test all(==(sum(1:60)), r)
+    # the first task of the new worker did not time out, and the new worker ran tasks
+    @test count(contains("caught exception during f eval"), msgs) == 0
+    @test length(taskpids) == 2
+    rmprocs(workers())
+    rm(tmpdir; recursive=true, force=true)
+end
+
+@testset "pmapreduce, only workers that get a task make a local result" begin
+    safe_addprocs(6)
+    @everywhere using Distributed, Schedulers
+    @everywhere begin
+        nzeros = Ref(0)
+        zeros_counted() = (nzeros[] += 1; zeros(Float32, 10))
+        foo_counted(r, tsk) = (r .+= tsk; sleep(2); nothing)
+        # a named function: an anonymous one would take the master's `nzeros` with it
+        nzeros_made() = nzeros[]
+    end
+
+    tmpdir = mktempdir(;cleanup=false)
+    options = SchedulerOptions(;scratch=tmpdir, zeros=zeros_counted)
+    logger = Test.TestLogger(; min_level=Logging.Info, catch_exceptions=true)
+    r,tsks = with_logger(logger) do
+        epmapreduce!(zeros(Float32, 10), options, foo_counted, 1:2)
+    end
+    msgs = [string(l.message) for l in logger.logs]
+    taskpids = unique(m[1] for m in filter(!isnothing, match.(r"^running task \d+ on process (\d+)", msgs)))
+
+    @test all(==(3), r)
+    # every worker is given to the map while tasks are left, but only those that got one made a local result
+    @test sum(pid->remotecall_fetch(nzeros_made, pid), workers()) == length(taskpids)
+    rmprocs(workers())
+    rm(tmpdir; recursive=true, force=true)
+end
+
+@testset "pmapreduce, a dropped local result is freed on its worker without the master's garbage collection" begin
+    safe_addprocs(1)
+    @everywhere using Distributed, Schedulers
+    @everywhere begin
+        nmade, nfreed = Ref(0), Ref(0)
+        zeros_tracked() = (nmade[] += 1; x = zeros(Float32, 10); finalizer(_->(nfreed[] += 1), x); x)
+        made_and_freed() = (GC.gc(); GC.gc(); GC.gc(); (nmade[], nfreed[]))
+    end
+
+    pid = workers()[1]
+    localresults = Dict(pid=>Schedulers.remotecall_default_threadpool(zeros_tracked, pid))
+    wait(localresults[pid])
+    # without garbage collection on the master, the worker only frees the local result if the master drops it explicitly
+    local counts
+    GC.enable(false)
+    try
+        Schedulers.drop_localresult!(localresults, pid)
+        sleep(2) # for the message that drops the reference to reach the worker
+        counts = remotecall_fetch(made_and_freed, pid)
+    finally
+        GC.enable(true)
+    end
+
+    @test isempty(localresults)
+    @test counts == (1, 1)
+    # a worker without a local result has nothing to drop
+    @test Schedulers.drop_localresult!(localresults, pid) === nothing
+    rmprocs(workers())
+end
+
+@testset "pmapreduce, after a checkpoint fails, the local result is made again from the last checkpoint, reduce_streaming=$streaming" for streaming in (false, true)
+    safe_addprocs(2)
+    @everywhere using Distributed, Schedulers
+    @everywhere begin
+        nfetch = Ref(0)
+        # the local result is fetched by each task, and by each checkpoint: the second checkpoint of each worker fails
+        fetch_failing(x) = ((nfetch[] += 1) == 4 && error("injected checkpoint failure"); fetch(x))
+        foo_reload(r, tsk) = (r .+= tsk; sleep(0.5); nothing)
+    end
+
+    tmpdir = mktempdir(;cleanup=false)
+    options = SchedulerOptions(;scratch=tmpdir, epmapreduce_fetch=fetch_failing, retries=1, reduce_streaming=streaming)
+    logger = Test.TestLogger(; min_level=Logging.Info, catch_exceptions=true)
+    r,tsks = with_logger(logger) do
+        epmapreduce!(zeros(Float32, 10), options, foo_reload, 1:8)
+    end
+    msgs = [string(l.message) for l in logger.logs]
+
+    # the task whose checkpoint failed ran again, on the local result made from the previous checkpoint
+    @test count(contains("caught exception during save_checkpoint"), msgs) >= 1
+    @test all(==(sum(1:8)), r)
+    rmprocs(workers())
+    rm(tmpdir; recursive=true, force=true)
+end
+
 @testset "copy SchedulerOptions" begin
     options = SchedulerOptions()
     _options = copy(options)
@@ -1116,7 +2091,9 @@ end
 
     @test 1 ∈ tsks
     @test 12 ∈ tsks
-    @test length(tsks) > 2
+    # besides the slow tasks, only short tasks still running at the end of the grace period can be skipped, those that are
+    # checked before they finish, which depends on timing
+    @test all(tsk->tsk ∈ (1, 12) || tsk > 12, tsks)
     @test g == ones(size(g)) .* (sum([1 : 22;]) - sum(tsks)) * 2
 end
 
@@ -1172,6 +2149,7 @@ end
                 false
             end
             if claimed
+                write(joinpath(requeue_dir, "claimed-at"), string(time()))
                 sleep(8)
                 write(joinpath(requeue_dir, "failed", "at"), string(time()))
                 error("checkpoint save failed after the grace window closed")
@@ -1193,7 +2171,11 @@ end
     if finished
         g, tsks = fetch(t)
         started = filter(tsk -> isfile(joinpath(dir, "start-$tsk")), 1:24)
-        requeued = filter(tsk -> isfile(joinpath(dir, "done-$tsk")), tsks)
+        # Tasks running when the window closed are timed out and skipped too, but their remote calls
+        # may still finish before their workers are removed; only the task whose save was held
+        # finished before that save began.
+        claimed_at = parse(Float64, read(joinpath(dir, "claimed-at"), String))
+        requeued = filter(tsk -> isfile(joinpath(dir, "done-$tsk")) && mtime(joinpath(dir, "done-$tsk")) <= claimed_at, tsks)
         failed_at = parse(Float64, read(joinpath(dir, "failed", "at"), String))
         @test length(requeued) == 1
         @test all(tsk -> mtime(joinpath(dir, "start-$tsk")) < failed_at, started)
