@@ -259,15 +259,16 @@ struct TimeoutException <: Exception
     elapsed::Float64
 end
 
-maximum_task_time(tsk_times, tsk_count, timeout_multiplier; min_timeout=0) = length(tsk_times) > max(0, floor(Int, 0.3*tsk_count)) ? max(median(tsk_times)*timeout_multiplier, min_timeout) : Inf
-
 #=
 Removing a checkpoint usually takes a fraction of a second, which `remotecall_wait_timeout` times as a second, so it
 would time out after `timeout_multiplier` seconds. But it can take longer, for example when the storage throttles
 requests and its client retries with a backoff, and a removal that times out costs its worker, which is taken to be
-bad. So a removal is given at least a minute.
+bad. So every call timed with `maximum_task_time`, such as saving, merging or removing checkpoints, is given at least a
+minute.
 =#
 const RM_CHECKPOINT_MIN_TIMEOUT = 60.0
+
+maximum_task_time(tsk_times, tsk_count, timeout_multiplier) = length(tsk_times) > max(0, floor(Int, 0.3*tsk_count)) ? max(median(tsk_times)*timeout_multiplier, RM_CHECKPOINT_MIN_TIMEOUT) : Inf
 
 struct PreemptException <: Exception end
 
@@ -308,11 +309,11 @@ function default_threadpool_checkpoint_call(preempt_channel_future, checkpoint_t
     fetch(t)
 end
 
-function remotecall_wait_timeout(tsk_times, tsk_count, timeout_multiplier, preempt_channel_future, checkpoint_task, restart_task, tsk, f, pid, args...; min_timeout=0, kwargs...)
+function remotecall_wait_timeout(tsk_times, tsk_count, timeout_multiplier, preempt_channel_future, checkpoint_task, restart_task, tsk, f, pid, args...; kwargs...)
     t = @async remotecall_wait(default_threadpool_checkpoint_call, pid, preempt_channel_future, checkpoint_task, restart_task, tsk, f, args...; kwargs...)
     tic = time()
     while !istaskdone(t)
-        if time() - tic > maximum_task_time(tsk_times, tsk_count, timeout_multiplier; min_timeout)
+        if time() - tic > maximum_task_time(tsk_times, tsk_count, timeout_multiplier)
             throw(TimeoutException(pid, time() - tic))
         end
         sleep(1)
@@ -1305,7 +1306,7 @@ and `epmap_kwargs` are as follows.
 * `zeros = ()->zeros(eltype(result), size(result))` the method used to initialize partial reductions
 * `retries=0` number of times to retry a task on a given machine before removing that machine from the cluster
 * `maxerrors=Inf` the maximum number of errors before we give-up and exit
-* `timeout_multiplier=5` if any (miscellaneous) task takes `timeout_multiplier` longer than the median (miscellaneous) task time, then abort that task; removing a checkpoint is given at least a minute
+* `timeout_multiplier=5` if any (miscellaneous) task takes `timeout_multiplier` longer than the median (miscellaneous) task time, and longer than a minute, then abort that task
 * `timeout_function_multiplier=5` if any (actual) task takes `timeout_function_multiplier` longer than the (robust) median (actual) task time, then abort that task
 * `null_tsk_runtime_threshold=0` the maximum duration (in seconds) for a task to be considered insignificant or ‘null’ and thus not included in the timeout measurement.
 * `skip_tsk_tol_ratio=0` the ratio of the total number of tasks that can be skipped
@@ -1621,8 +1622,8 @@ function epmapreduce_map(f, results::T, epmap_eloop, epmap_journal, options, arg
                 try
                     if old_checkpoint !== nothing
                         journal_start!(epmap_journal; stage="rmcheckpoints", tsk, pid, hostname)
-                        @debug "deleting old checkpoint, pid=$pid, tsk=$tsk, tsk_count=$(epmap_eloop.tsk_count), length(rm_times)=$(length(rm_times)), options.timeout_multiplier=$(options.timeout_multiplier), maximum_task_time=$(maximum_task_time(rm_times, epmap_eloop.tsk_count, options.timeout_multiplier; min_timeout=RM_CHECKPOINT_MIN_TIMEOUT))"
-                        options.keepcheckpoints || remotecall_wait_timeout(rm_times, epmap_eloop.tsk_count, options.timeout_multiplier, nothing, tsk->nothing, tsk->nothing, 0, options.rm_checkpoint, pid, old_checkpoint; min_timeout=RM_CHECKPOINT_MIN_TIMEOUT)
+                        @debug "deleting old checkpoint, pid=$pid, tsk=$tsk, tsk_count=$(epmap_eloop.tsk_count), length(rm_times)=$(length(rm_times)), options.timeout_multiplier=$(options.timeout_multiplier), maximum_task_time=$(maximum_task_time(rm_times, epmap_eloop.tsk_count, options.timeout_multiplier))"
+                        options.keepcheckpoints || remotecall_wait_timeout(rm_times, epmap_eloop.tsk_count, options.timeout_multiplier, nothing, tsk->nothing, tsk->nothing, 0, options.rm_checkpoint, pid, old_checkpoint)
                         @debug "...done deleting old checkpoint, pid=$pid, tsk=$tsk"
                         journal_stop!(epmap_journal; stage="rmcheckpoint", tsk, pid, fault=false)
                     end
@@ -1822,7 +1823,7 @@ function epmapreduce_reduce!(result::T, epmap_eloop, epmap_journal, options) whe
                     options.keepcheckpoints || @debug "removing checkpoint 1, pid=$pid" checkpoint1
                     journal_start!(epmap_journal; stage="reduce", tsk=0, pid, hostname)
                     # We don't have a good way for estimating the number of deletion tasks (due to the dynamic nature of the resources), so we choose an arbibrary number (10).
-                    options.keepcheckpoints || remotecall_wait_timeout(rm_times, 10, options.timeout_multiplier, nothing, tsk->nothing, tsk->nothing,  0, options.rm_checkpoint, pid, checkpoint1; min_timeout=RM_CHECKPOINT_MIN_TIMEOUT)
+                    options.keepcheckpoints || remotecall_wait_timeout(rm_times, 10, options.timeout_multiplier, nothing, tsk->nothing, tsk->nothing,  0, options.rm_checkpoint, pid, checkpoint1)
                     journal_stop!(epmap_journal; stage="reduce", tsk=0, pid, fault=false)
                     options.keepcheckpoints || @debug "removed checkpoint 1, pid=$pid, rm_times_length=$(length(rm_times)), rm_times_extrema=$(length(rm_times) > 0 ? extrema(rm_times) : (0.0,0.0))" checkpoint1
                 catch e
@@ -1846,7 +1847,7 @@ function epmapreduce_reduce!(result::T, epmap_eloop, epmap_journal, options) whe
                     options.keepcheckpoints || @debug "removing checkpoint 2, pid=$pid" checkpoint2
                     journal_start!(epmap_journal; stage="reduce", tsk=0, pid, hostname)
                     # We don't have a good way for estimating the number of deletion tasks (due to the dynamic nature of the resources), so we choose an arbibrary number (10).
-                    options.keepcheckpoints || remotecall_wait_timeout(rm_times, 10, options.timeout_multiplier, nothing, tsk->nothing, tsk->nothing, 0, options.rm_checkpoint, pid, checkpoint2; min_timeout=RM_CHECKPOINT_MIN_TIMEOUT)
+                    options.keepcheckpoints || remotecall_wait_timeout(rm_times, 10, options.timeout_multiplier, nothing, tsk->nothing, tsk->nothing, 0, options.rm_checkpoint, pid, checkpoint2)
                     journal_stop!(epmap_journal; stage="reduce", tsk=0, pid, fault=false)
                     options.keepcheckpoints || @debug "removed checkpoint 2, pid=$pid, rm_times_length=$(length(rm_times)), rm_times_extrema=$(length(rm_times) > 0 ? extrema(rm_times) : (0.0,0.0))" checkpoint2
                 catch e
