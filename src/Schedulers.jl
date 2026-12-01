@@ -261,6 +261,24 @@ end
 
 maximum_task_time(tsk_times, tsk_count, timeout_multiplier) = length(tsk_times) > max(0, floor(Int, 0.3*tsk_count)) ? median(tsk_times)*timeout_multiplier : Inf
 
+# The times of earlier calls, for calls that are given at least `min_timeout` seconds before they time out
+struct TimesWithMinTimeout <: AbstractVector{Float64}
+    times::Vector{Float64}
+    min_timeout::Float64
+end
+Base.size(t::TimesWithMinTimeout) = size(t.times)
+Base.getindex(t::TimesWithMinTimeout, i::Int) = t.times[i]
+Base.push!(t::TimesWithMinTimeout, time) = (push!(t.times, time); t)
+maximum_task_time(t::TimesWithMinTimeout, tsk_count, timeout_multiplier) = max(maximum_task_time(t.times, tsk_count, timeout_multiplier), t.min_timeout)
+
+#=
+Removing a checkpoint usually takes a fraction of a second, which `remotecall_wait_timeout` times as a second, so it
+would time out after `timeout_multiplier` seconds. But it can take longer, for example when the storage throttles
+requests and its client retries with a backoff, and a removal that times out costs its worker, which is taken to be
+bad. So a removal is given at least a minute.
+=#
+const RM_CHECKPOINT_MIN_TIMEOUT = 60.0
+
 struct PreemptException <: Exception end
 
 function default_threadpool_checkpoint_call(preempt_channel_future, checkpoint_task, restart_task, tsk, f, args...; kwargs...)
@@ -1297,7 +1315,7 @@ and `epmap_kwargs` are as follows.
 * `zeros = ()->zeros(eltype(result), size(result))` the method used to initialize partial reductions
 * `retries=0` number of times to retry a task on a given machine before removing that machine from the cluster
 * `maxerrors=Inf` the maximum number of errors before we give-up and exit
-* `timeout_multiplier=5` if any (miscellaneous) task takes `timeout_multiplier` longer than the median (miscellaneous) task time, then abort that task
+* `timeout_multiplier=5` if any (miscellaneous) task takes `timeout_multiplier` longer than the median (miscellaneous) task time, then abort that task; removing a checkpoint is given at least a minute
 * `timeout_function_multiplier=5` if any (actual) task takes `timeout_function_multiplier` longer than the (robust) median (actual) task time, then abort that task
 * `null_tsk_runtime_threshold=0` the maximum duration (in seconds) for a task to be considered insignificant or ‘null’ and thus not included in the timeout measurement.
 * `skip_tsk_tol_ratio=0` the ratio of the total number of tasks that can be skipped
@@ -1433,7 +1451,7 @@ function epmapreduce_map(f, results::T, epmap_eloop, epmap_journal, options, arg
 
     tsk_times = epmap_eloop.tsk_times
     checkpoint_times = Float64[]
-    rm_times = Float64[]
+    rm_times = TimesWithMinTimeout(Float64[], RM_CHECKPOINT_MIN_TIMEOUT)
 
     # work loop
     @sync while true
@@ -1669,7 +1687,7 @@ function epmapreduce_reduce!(result::T, epmap_eloop, epmap_journal, options) whe
 
     # Seeding with a large value to account for potential throttling of various cloud storage services
     reduce_times = Float64[300.0]
-    rm_times = Float64[300.0]
+    rm_times = TimesWithMinTimeout(Float64[300.0], RM_CHECKPOINT_MIN_TIMEOUT)
 
     @sync while true
         @debug "reduce, interrupted=$(epmap_eloop.interrupted)"

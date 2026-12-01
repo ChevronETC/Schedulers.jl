@@ -724,6 +724,60 @@ end
     rm(tmpdir; recursive=true)
 end
 
+@testset "epmapreduce! removing a checkpoint does not time out in less than a minute" begin
+    safe_addprocs(4)
+    @everywhere using Distributed, Schedulers
+    pids = workers()
+    dir = mktempdir()
+    @everywhere rm_dir = $dir
+
+    @everywhere function foo_rm(r, tsk)
+        r .+= tsk
+        sleep(1)
+        nothing
+    end
+
+    # The reduction removes the checkpoints that a merge has read. The map removes checkpoints that were never read.
+    @everywhere function load_checkpoint_rm(checkpoint)
+        touch(joinpath(rm_dir, "read-" * basename(checkpoint)))
+        Schedulers.default_load_checkpoint(checkpoint)
+    end
+
+    # Removals are timed as a second, so with the default timeout_multiplier they would time out after 5 seconds, once
+    # enough of them are timed (4 by the map, 3 by the reduction). The 6th removal by the map and the 4th by the
+    # reduction take 10 seconds, as when the storage throttles requests.
+    @everywhere function rm_checkpoint_slow(checkpoint)
+        if myid() != 1
+            stage = isfile(joinpath(rm_dir, "read-" * basename(checkpoint))) ? "reduce" : "map"
+            # each removal takes the next number of its stage, by creating a directory for it
+            n = 1
+            while true
+                try
+                    mkdir(joinpath(rm_dir, "$stage-$n"))
+                    break
+                catch
+                    ispath(joinpath(rm_dir, "$stage-$n")) || rethrow()
+                    n += 1
+                end
+            end
+            n == (stage == "map" ? 6 : 4) && sleep(10)
+        end
+        Schedulers.default_rm_checkpoint(checkpoint)
+    end
+
+    tmpdir = mktempdir(;cleanup=false)
+    options = SchedulerOptions(; scratch=tmpdir, load_checkpoint=load_checkpoint_rm, rm_checkpoint=rm_checkpoint_slow)
+    r,tsks = epmapreduce!(zeros(Float32, 10), options, foo_rm, 1:12)
+
+    @test r ≈ sum(1:12) * ones(10)
+    @test isdir(joinpath(dir, "map-6")) && isdir(joinpath(dir, "reduce-4")) # the slow removals ran
+    @test workers() == pids # and cost no worker
+
+    rmprocs(workers())
+    rm(tmpdir; recursive=true, force=true)
+    rm(dir; recursive=true, force=true)
+end
+
 @testset "pmapreduce, growing cluster test" begin
     safe_addprocs(5)
     @everywhere using Distributed, Schedulers, Random, Test
