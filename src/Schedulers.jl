@@ -624,6 +624,12 @@ function loop(eloop::ElasticLoop, journal, journal_task_callback, tsk_map, tsk_r
 
     initializing_pids = Set{Int}()
     bad_pids = Set{Int}()
+    #=
+    Workers that are being removed. A worker stays in `workers()` until rmprocs gets to it, which can take a while, since
+    rmprocs first waits for Distributed's worker lock, which is held while other workers join the cluster. Until then,
+    like the bad workers waiting for their removal, it gets no work, and is not initialized again.
+    =#
+    removing_pids = Set{Int}()
     wrkrs = Dict{Int, Union{Distributed.LocalProcess, Distributed.Worker}}()
 
     is_tasks_done_message_sent = false
@@ -779,7 +785,7 @@ function loop(eloop::ElasticLoop, journal, journal_task_callback, tsk_map, tsk_r
             _epmap_minworkers = _epmap_maxworkers
         end
 
-        uninitialized_pids = filter(pid->(pid ∉ initializing_pids && pid ∉ eloop.initialized_pids), workers())
+        uninitialized_pids = filter(pid->(pid ∉ initializing_pids && pid ∉ eloop.initialized_pids && pid ∉ bad_pids && pid ∉ removing_pids), workers())
 
         for uninitialized_pid in uninitialized_pids
             if !haskey(Distributed.map_pid_wrkr, uninitialized_pid)
@@ -818,9 +824,9 @@ function loop(eloop::ElasticLoop, journal, journal_task_callback, tsk_map, tsk_r
             end
         end
 
-        free_pids = filter(pid->(pid ∈ eloop.initialized_pids && pid ∉ eloop.used_pids_map && pid ∉ eloop.used_pids_reduce && pid ∉ bad_pids), workers())
+        free_pids = filter(pid->(pid ∈ eloop.initialized_pids && pid ∉ eloop.used_pids_map && pid ∉ eloop.used_pids_reduce && pid ∉ bad_pids && pid ∉ removing_pids), workers())
 
-        push!(loop_log_cache, "workers()=$(workers()), free_pids=$free_pids, used_pids_map=$(eloop.used_pids_map), used_pids_reduce=$(eloop.used_pids_reduce), bad_pids=$bad_pids, initialized_pids=$(eloop.initialized_pids)")
+        push!(loop_log_cache, "workers()=$(workers()), free_pids=$free_pids, used_pids_map=$(eloop.used_pids_map), used_pids_reduce=$(eloop.used_pids_reduce), bad_pids=$bad_pids, removing_pids=$removing_pids, initialized_pids=$(eloop.initialized_pids)")
         push!(loop_log_cache, "channel lengths: map_add=$(eloop.pid_channel_map_add.n_avail_items), map_remove=$(eloop.pid_channel_map_remove.n_avail_items), reduce_add=$(eloop.pid_channel_reduce_add.n_avail_items), reduce_remove=$(eloop.pid_channel_reduce_remove.n_avail_items)")
         yield()
 
@@ -881,12 +887,13 @@ function loop(eloop::ElasticLoop, journal, journal_task_callback, tsk_map, tsk_r
                     push!(rm_pids, pop!(bad_pids))
                 end
                 δ += length(rm_pids)
+                if δ < 0
+                    idle_pids = filter(pid->pid ∉ eloop.used_pids_map && pid ∉ eloop.used_pids_reduce && pid ∉ rm_pids, workers())
+                    append!(rm_pids, idle_pids[1:min(-δ, length(idle_pids))])
+                end
+                union!(removing_pids, rm_pids)
                 tsk_addrmprocs_tic = time()
                 tsk_addrmprocs = @async begin
-                    if δ < 0
-                        free_pids = filter(pid->pid ∉ eloop.used_pids_map && pid ∉ eloop.used_pids_reduce, workers())
-                        push!(rm_pids, free_pids[1:min(-δ, length(free_pids))]...)
-                    end
                     push!(loop_log_cache, "calling rmprocs on $rm_pids")
                     try
                         robust_rmprocs(rm_pids; waitfor=addrmprocs_timeout)
@@ -897,6 +904,7 @@ function loop(eloop::ElasticLoop, journal, journal_task_callback, tsk_map, tsk_r
                     for rm_pid in rm_pids
                         haskey(wrkrs, rm_pid) && delete!(wrkrs, rm_pid)
                     end
+                    setdiff!(removing_pids, rm_pids)
                 end
             elseif δ > 0
                 try
