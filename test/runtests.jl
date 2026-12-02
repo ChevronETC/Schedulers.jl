@@ -778,6 +778,80 @@ end
     rm(dir; recursive=true, force=true)
 end
 
+@testset "epmapreduce! a worker that is being removed gets no more work" begin
+    safe_addprocs(4)
+    @everywhere using Distributed, Schedulers
+    badpid = workers()[1]
+    @everywhere function foo_removed(r, tsk, badpid)
+        if myid() == badpid
+            # hold up the removal of this worker, as while other workers join the cluster: rmprocs waits for this lock
+            remotecall_fetch(1) do
+                @async begin
+                    lock(Distributed.worker_lock)
+                    try
+                        sleep(5)
+                    finally
+                        unlock(Distributed.worker_lock)
+                    end
+                end
+                nothing
+            end
+            error("this worker is bad")
+        end
+        r .+= tsk
+        sleep(1)
+        nothing
+    end
+
+    tmpdir = mktempdir(;cleanup=false)
+    options = SchedulerOptions(;scratch=tmpdir)
+    logger = Test.TestLogger(; min_level=Logging.Debug, catch_exceptions=true)
+    r,tsks = with_logger(logger) do
+        epmapreduce!(zeros(Float32, 10), options, foo_removed, 1:12, badpid)
+    end
+    msgs = [string(l.message) for l in logger.logs]
+
+    @test r ≈ sum(1:12) * ones(10)
+    # the bad worker was given to the map once, failed its task, and got no more tasks or merges while it was removed
+    @test count(==("map, pid=$badpid"), msgs) == 1
+    @test count(==("reduce, pid=$badpid"), msgs) == 0
+    @test badpid ∉ workers()
+    rmprocs(workers())
+    rm(tmpdir; recursive=true, force=true)
+end
+
+@testset "epmap does not initialize a worker again once its initialization failed" begin
+    safe_addprocs(4)
+    @everywhere using Distributed, Schedulers
+    badpid = workers()[1]
+    @everywhere foo_init(tsk) = (sleep(1); nothing)
+
+    ninits = Ref(0)
+    function init_fails(pid)
+        if pid == badpid
+            ninits[] += 1
+            # hold up the removal of this worker, as while other workers join the cluster: rmprocs waits for this lock
+            ninits[] == 1 && @async begin
+                lock(Distributed.worker_lock)
+                try
+                    sleep(5)
+                finally
+                    unlock(Distributed.worker_lock)
+                end
+            end
+            error("this worker fails to initialize")
+        end
+        nothing
+    end
+
+    options = SchedulerOptions(;init=init_fails)
+    epmap(options, foo_init, 1:12)
+
+    @test ninits[] == 1 # neither while it waits for its removal to start, nor while rmprocs waits for the lock
+    @test badpid ∉ workers()
+    rmprocs(workers())
+end
+
 @testset "pmapreduce, growing cluster test" begin
     safe_addprocs(5)
     @everywhere using Distributed, Schedulers, Random, Test
