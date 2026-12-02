@@ -259,7 +259,16 @@ struct TimeoutException <: Exception
     elapsed::Float64
 end
 
-maximum_task_time(tsk_times, tsk_count, timeout_multiplier) = length(tsk_times) > max(0, floor(Int, 0.3*tsk_count)) ? median(tsk_times)*timeout_multiplier : Inf
+#=
+Removing a checkpoint usually takes a fraction of a second, which `remotecall_wait_timeout` times as a second, so it
+would time out after `timeout_multiplier` seconds. But it can take longer, for example when the storage throttles
+requests and its client retries with a backoff, and a removal that times out costs its worker, which is taken to be
+bad. So every call timed with `maximum_task_time`, such as saving, merging or removing checkpoints, is given at least a
+minute.
+=#
+const RM_CHECKPOINT_MIN_TIMEOUT = 60.0
+
+maximum_task_time(tsk_times, tsk_count, timeout_multiplier) = length(tsk_times) > max(0, floor(Int, 0.3*tsk_count)) ? max(median(tsk_times)*timeout_multiplier, RM_CHECKPOINT_MIN_TIMEOUT) : Inf
 
 struct PreemptException <: Exception end
 
@@ -1297,7 +1306,7 @@ and `epmap_kwargs` are as follows.
 * `zeros = ()->zeros(eltype(result), size(result))` the method used to initialize partial reductions
 * `retries=0` number of times to retry a task on a given machine before removing that machine from the cluster
 * `maxerrors=Inf` the maximum number of errors before we give-up and exit
-* `timeout_multiplier=5` if any (miscellaneous) task takes `timeout_multiplier` longer than the median (miscellaneous) task time, then abort that task
+* `timeout_multiplier=5` if any (miscellaneous) task takes `timeout_multiplier` longer than the median (miscellaneous) task time, and longer than a minute, then abort that task
 * `timeout_function_multiplier=5` if any (actual) task takes `timeout_function_multiplier` longer than the (robust) median (actual) task time, then abort that task
 * `null_tsk_runtime_threshold=0` the maximum duration (in seconds) for a task to be considered insignificant or ‘null’ and thus not included in the timeout measurement.
 * `skip_tsk_tol_ratio=0` the ratio of the total number of tasks that can be skipped
