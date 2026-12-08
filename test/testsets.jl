@@ -11,6 +11,16 @@ function safe_addprocs(n)
     end
 end
 
+# The lowest pid of the workers that `init` has given a preempt channel in `p`. Schedulers initializes a worker only once
+# it has joined the cluster: a message that reaches a worker before then breaks its connection (see `has_joined`).
+function initialized_worker(p)
+    while true
+        pids = filter(in(workers()), collect(keys(p)))
+        isempty(pids) || return minimum(pids)
+        sleep(1)
+    end
+end
+
 @testset "pmap, stable cluster test" begin
     safe_addprocs(5)
     @everywhere using Distributed, Schedulers
@@ -382,7 +392,7 @@ end
     t = @async epmap(options, i->foo5d(i,s,r), 1:4)
 
     sleep(25)
-    remotecall_wait(signal_preempt, workers()[1], p)
+    remotecall_wait(signal_preempt, initialized_worker(p), p)
 
     journal,tsks = fetch(t)
     files = filter(f->startswith(f, "testfile-$r"), readdir())
@@ -1123,10 +1133,7 @@ end
     t = @async epmapreduce!(zeros(2), options, (result,i)->foo18(result,i,s,r), 1:4)
 
     sleep(25)
-    while nprocs() == 1
-        sleep(25)
-    end
-    remotecall_wait(signal_preempt, workers()[1], p)
+    remotecall_wait(signal_preempt, initialized_worker(p), p)
 
     result,tsks = fetch(t)
     @test result ≈ [40.0,40.0]
