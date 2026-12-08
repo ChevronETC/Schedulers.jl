@@ -1,7 +1,8 @@
 # Each top-level @testset of testsets.jl runs in its own fresh process, in parallel
 # (ParallelTestRunner.jl), and its output is printed as one block after the run.
 # `julia --project=test test/runtests.jl --help` lists the options, e.g. `--list`,
-# `--jobs=N`, or test names (prefixes, `!` to skip) to run only those.
+# `--jobs=N`, or test names (prefixes, `!` to skip) to run only those, and
+# `--shard=i/n` runs only the i-th of n shares of the tests (CI splits them over runners).
 using Schedulers
 using ParallelTestRunner
 
@@ -32,4 +33,20 @@ end
 # inherit: tests write files to tempdir() and to the working directory under fixed names.
 test_worker(name) = addworker(; env=["TMPDIR" => mktempdir()])
 
-runtests(Schedulers, ARGS; testsuite, test_worker)
+args = parse_args(ARGS; custom=["shard"])
+
+# Shard i of n is every n-th test by name, from the i-th: each test is in exactly one shard,
+# new tests included. Dealing them out by measured duration instead balances the shards only
+# slightly better.
+let shard = args.custom["shard"]
+    if shard !== nothing
+        spec = something(shard)
+        m = spec === nothing ? nothing : match(r"^(\d+)/(\d+)$", spec)
+        i, n = m === nothing ? (0, 0) : parse.(Int, m.captures)
+        1 <= i <= n || error("expected --shard=i/n with 1 <= i <= n, got $(repr(spec))")
+        names = sort!(collect(keys(testsuite)))
+        filter!(((name, _),) -> mod1(findfirst(==(name), names), n) == i, testsuite)
+    end
+end
+
+runtests(Schedulers, args; testsuite, test_worker)
