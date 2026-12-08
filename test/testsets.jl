@@ -323,7 +323,8 @@ end
         write(joinpath(tempdir(), "task-$s-$tsk.txt"), "$tsk, $(myid())")
     end
 
-    options = SchedulerOptions(;maxworkers=5, skip_tasks_that_timeout=true)
+    # time out only task 20: the other tasks take about a second, but can take several on a loaded machine
+    options = SchedulerOptions(;maxworkers=5, skip_tasks_that_timeout=true, timeout_function_multiplier=20)
     journal,tsks = epmap(options, foo5c, 1:20, s)
     @test tsks == [20]
 
@@ -1058,7 +1059,8 @@ end
     tmpdirs = [mktempdir(;cleanup=false) for i=1:3]
 
     a,b = 2,3
-    options = SchedulerOptions(;scratch=tmpdirs, keepcheckpoints=true, skip_tasks_that_timeout=true)
+    # time out only task 20: the other tasks take about a second, but can take several on a loaded machine
+    options = SchedulerOptions(;scratch=tmpdirs, keepcheckpoints=true, skip_tasks_that_timeout=true, timeout_function_multiplier=20)
     x,tsks = epmapreduce!(zeros(Float32,10), options, foo17, 1:100, a; b=b)
     @test tsks == [20]
 
@@ -1189,10 +1191,12 @@ end
 
     function foo7(x, tsk, iter)
         @show iter
+        # the first attempt sets the timeout, 2x its time, which the later attempts must exceed: a task that errors is
+        # retried forever, and only the timeout skips it. The first attempt can take several seconds on a loaded machine.
         if iter < 3
             sleep(2)
         else
-            sleep(10)
+            sleep(600)
         end
         error("I don't want the task to complete, iteration=$iter")
     end
