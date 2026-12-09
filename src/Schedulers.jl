@@ -316,6 +316,8 @@ remote call.
 =#
 function wait_for(check, t::Task)
     done = Threads.Event(true)
+    # wake up as soon as `t` is done; if `t` failed, `wait(t)` throws its exception, which is ignored here, since the
+    # caller rethrows it with `fetch(t)`
     @async begin
         try
             wait(t)
@@ -323,14 +325,16 @@ function wait_for(check, t::Task)
         end
         notify(done)
     end
-    while !istaskdone(t)
-        check()
-        timer = Timer(_->notify(done), 1)
-        try
+    # and once a second, to call `check()`: one repeating timer per wait, rather than a new timer every second. It is
+    # closed however the loop ends, including when `check()` throws, since it would keep running otherwise.
+    timer = Timer(_->notify(done), 1; interval=1)
+    try
+        while !istaskdone(t)
+            check()
             wait(done)
-        finally
-            close(timer)
         end
+    finally
+        close(timer)
     end
     nothing
 end
