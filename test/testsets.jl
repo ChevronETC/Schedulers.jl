@@ -909,8 +909,8 @@ end
 
     sleep(20)
     _nworkers = 10
-    sleep(20)
-    @test nworkers() > 5
+    # starting 5 more workers can take more than 20 seconds on a loaded runner
+    @test timedwait(()->nworkers() > 5, 120.0; pollint=1.0) == :ok
 
     x,tsks = fetch(tsk)
 
