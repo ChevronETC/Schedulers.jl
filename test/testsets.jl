@@ -237,6 +237,42 @@ end
     end
 end
 
+# Starts local workers, and connects to the first worker of each `addprocs` call 5 seconds late. Until then, Distributed
+# lists the other workers of the call in `workers()`, but does not send them the cluster cookie yet: it first needs the
+# address of the first worker, to send it to them.
+struct LateFirstConnectManager <: ClusterManager
+    manager::Distributed.LocalManager
+    isfirst::Base.RefValue{Bool}
+end
+LateFirstConnectManager(n) = LateFirstConnectManager(Distributed.LocalManager(n, true), Ref(true))
+Distributed.launch(m::LateFirstConnectManager, params::Dict, launched::Array, c::Condition) = Distributed.launch(m.manager, params, launched, c)
+Distributed.manage(m::LateFirstConnectManager, pid::Integer, config::WorkerConfig, op::Symbol) = Distributed.manage(m.manager, pid, config, op)
+Distributed.kill(m::LateFirstConnectManager, pid::Int, config::WorkerConfig) = Distributed.kill(m.manager, pid, config)
+function Distributed.connect(m::LateFirstConnectManager, pid::Int, config::WorkerConfig)
+    if m.isfirst[]
+        m.isfirst[] = false
+        sleep(5)
+    end
+    invoke(Distributed.connect, Tuple{ClusterManager,Int,WorkerConfig}, m, pid, config)
+end
+
+@testset "epmap initializes a new worker once it has joined the cluster" begin
+    safe_addprocs(1)
+    @everywhere using Distributed, Schedulers
+    @everywhere foo_joined(tsk) = (sleep(1); nothing)
+
+    added = Int[]
+    options = SchedulerOptions(; minworkers=4, maxworkers=4, addprocs=n->append!(added, addprocs(LateFirstConnectManager(n))))
+    journal, tsks = epmap(options, foo_joined, 1:20)
+
+    # a message that reaches a new worker before the cluster cookie breaks its connection, so that it never joins, and
+    # its `addprocs` call fails
+    @test length(added) == 3
+    @test nworkers() == 4
+
+    rmprocs(workers())
+end
+
 @testset "pmap with timeout" begin
     using Distributed, Schedulers
 
@@ -719,6 +755,38 @@ end
     @test x ≈ sum(a*b*[1:10;]) * ones(10)
     @test mapreduce(file->startswith(file, "checkpoint"), +, ["x";readdir(tmpdir)]) == 0
     rm(tmpdir; recursive=true)
+end
+
+@testset "epmap does not initialize a worker again once its initialization failed" begin
+    safe_addprocs(4)
+    @everywhere using Distributed, Schedulers
+    badpid = workers()[1]
+    @everywhere foo_init(tsk) = (sleep(1); nothing)
+
+    ninits = Ref(0)
+    function init_fails(pid)
+        if pid == badpid
+            ninits[] += 1
+            # hold up the removal of this worker, as while other workers join the cluster: rmprocs waits for this lock
+            ninits[] == 1 && @async begin
+                lock(Distributed.worker_lock)
+                try
+                    sleep(5)
+                finally
+                    unlock(Distributed.worker_lock)
+                end
+            end
+            error("this worker fails to initialize")
+        end
+        nothing
+    end
+
+    options = SchedulerOptions(;init=init_fails)
+    epmap(options, foo_init, 1:12)
+
+    @test ninits[] == 1 # neither while it waits for its removal to start, nor while rmprocs waits for the lock
+    @test badpid ∉ workers()
+    rmprocs(workers())
 end
 
 @testset "pmapreduce, growing cluster test" begin
@@ -1245,26 +1313,33 @@ end
     safe_addprocs(1)
     @everywhere using Distributed, Schedulers
     pid = workers()[1]
+    # a map task times out after timeout_function_multiplier times the median time of the earlier tasks
+    options = SchedulerOptions(; timeout_function_multiplier=2)
+    eloop = Schedulers.ElasticLoop(Nothing, 1:4, options; isreduce=false)
     call_wait(f, times=Float64[]) = Schedulers.remotecall_wait_timeout(times, 1, 5.0, nothing, tsk->nothing, tsk->nothing, 0, f, pid)
-    call_fetch() = Schedulers.remotecall_fetch_timeout(60, 1, 1, nothing, tsk->nothing, tsk->nothing, 0, gethostname, pid)
-    call_wait(()->nothing); call_fetch() # compile
-    # the fastest of a few calls, so that an occasional pause (e.g. garbage collection) does not count; waiting with
-    # sleep(1) made every call take at least a second
+    call_fetch(f) = Schedulers.remotecall_fetch_timeout(60, 1, 1, nothing, tsk->nothing, tsk->nothing, 0, f, pid)
+    call_task(f, times=Float64[]) = Schedulers.remotecall_func_wait_timeout(times, eloop, options, nothing, tsk->nothing, tsk->nothing, 1, f, pid)
+    call_wait(()->nothing); call_fetch(gethostname); call_task(()->nothing) # compile
+    # the fastest of a few calls, so that an occasional pause (for example for garbage collection) does not count;
+    # waiting with sleep(1) made every call take at least a second
     fastest(f) = minimum(_->@elapsed(f()), 1:3)
 
-    @test fastest(()->call_wait(()->nothing)) < 0.5
-    @test fastest(call_fetch) < 0.5
+    @test fastest(()->call_wait(()->nothing)) < 0.5   # saving, merging or removing checkpoints
+    @test fastest(()->call_fetch(gethostname)) < 0.5  # looking up the hostname of a worker
+    @test fastest(()->call_task(()->nothing)) < 0.5   # running a map task
     # failures are reported right away too
     @test fastest(()->try call_wait(()->error("expected error")) catch end) < 0.5
-    # and timeouts still apply: the limit here is 5 times the median of the earlier times, 1 second
-    t = @elapsed @test_throws Schedulers.TimeoutException call_wait(()->sleep(5), [0.2, 0.2])
-    @test 1 <= t < 3
-    # fast calls are timed as taking a second, and others are timed in whole seconds, rounded up, as when calls were
-    # polled once a second, so that timeouts based on them stay as they were
-    times = Float64[]
-    call_wait(()->nothing, times)
-    call_wait(()->sleep(1.2), times)
-    @test times == [1.0, 2.0]
+    # and timeouts still apply: here after 2 times the median of the earlier task times, 1 second
+    t = @elapsed @test_throws Schedulers.TimeoutException call_task(()->sleep(10), [1.0, 1.0])
+    @test 2 <= t < 4
+    # times are recorded in whole seconds, rounded up, and at least a second, as when calls were polled once a second,
+    # so that the timeouts that are based on them stay as they were
+    task_times, rm_times = Float64[], Float64[]
+    call_task(()->nothing, task_times)
+    call_task(()->sleep(1.2), task_times)
+    call_wait(()->nothing, rm_times)
+    @test task_times == [1.0, 2.0]
+    @test rm_times == [1.0]
     rmprocs(workers())
 end
 
@@ -1831,24 +1906,58 @@ end
     rm(tmpdir; recursive=true, force=true)
 end
 
-@testset "removing a checkpoint does not time out in less than a minute" begin
-    # removing a checkpoint usually takes a fraction of a second, which is timed as a second
-    times = [300.0; fill(1.0, 20)]
-    @test Schedulers.maximum_task_time(times, 10, 5) == 5.0
-    @test Schedulers.maximum_task_time(Schedulers.TimesAtLeast(times, 60.0, 5.0), 10, 5) == 60.0
-    # longer usual times still give longer timeouts
-    @test Schedulers.maximum_task_time(Schedulers.TimesAtLeast([300.0; fill(20.0, 20)], 60.0, 5.0), 10, 5) == 100.0
-    # and times are recorded as they are
-    t = Schedulers.TimesAtLeast(Float64[], 60.0, 5.0)
-    push!(t, 2.0)
-    @test t.times == [2.0]
-
-    # a call that takes longer than a few seconds, but less than a minute, does not time out
-    safe_addprocs(1)
+@testset "epmapreduce! removing a checkpoint does not time out in less than a minute" begin
+    safe_addprocs(4)
     @everywhere using Distributed, Schedulers
-    @everywhere sleep_rm(seconds) = (sleep(seconds); nothing)
-    @test Schedulers.remotecall_wait_timeout(Schedulers.TimesAtLeast([300.0; fill(1.0, 20)], 60.0, 5.0), 10, 5.0, nothing, tsk->nothing, tsk->nothing, 0, sleep_rm, workers()[1], 7) === nothing
+    pids = workers()
+    dir = mktempdir()
+    @everywhere rm_dir = $dir
+
+    @everywhere function foo_rm(r, tsk)
+        r .+= tsk
+        sleep(1)
+        nothing
+    end
+
+    # The reduction removes the checkpoints that a merge has read. The map removes checkpoints that were never read.
+    @everywhere function load_checkpoint_rm(checkpoint)
+        touch(joinpath(rm_dir, "read-" * basename(checkpoint)))
+        Schedulers.default_load_checkpoint(checkpoint)
+    end
+
+    # Removals are timed as a second, so with the default timeout_multiplier they would time out after 5 seconds, once
+    # enough of them are timed (4 by the map, 3 by the reduction). The 6th removal by the map and the 4th by the
+    # reduction take 10 seconds, as when the storage throttles requests.
+    @everywhere function rm_checkpoint_slow(checkpoint)
+        if myid() != 1
+            stage = isfile(joinpath(rm_dir, "read-" * basename(checkpoint))) ? "reduce" : "map"
+            # each removal takes the next number of its stage, by creating a directory for it
+            n = 1
+            while true
+                try
+                    mkdir(joinpath(rm_dir, "$stage-$n"))
+                    break
+                catch
+                    ispath(joinpath(rm_dir, "$stage-$n")) || rethrow()
+                    n += 1
+                end
+            end
+            n == (stage == "map" ? 6 : 4) && sleep(10)
+        end
+        Schedulers.default_rm_checkpoint(checkpoint)
+    end
+
+    tmpdir = mktempdir(;cleanup=false)
+    options = SchedulerOptions(; scratch=tmpdir, load_checkpoint=load_checkpoint_rm, rm_checkpoint=rm_checkpoint_slow)
+    r,tsks = epmapreduce!(zeros(Float32, 10), options, foo_rm, 1:12)
+
+    @test r ≈ sum(1:12) * ones(10)
+    @test isdir(joinpath(dir, "map-6")) && isdir(joinpath(dir, "reduce-4")) # the slow removals ran
+    @test workers() == pids # and cost no worker
+
     rmprocs(workers())
+    rm(tmpdir; recursive=true, force=true)
+    rm(dir; recursive=true, force=true)
 end
 
 @testset "pmapreduce, assigning the result to a global at the top level of a script" begin

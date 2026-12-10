@@ -112,10 +112,8 @@ function journal_stop!(journal, epmap_journal_task_callback=tsk->nothing; stage,
     end
 end
 
-#=
-The names of `Main` that have a value.  Since Julia 1.12, a global of `Main` is declared before it is assigned, for
-example while `x = epmapreduce!(...)` runs at the top level of a script, and evaluating it then throws.
-=#
+# The names of Main that have a value. Since Julia 1.12, a top-level assignment such as `x = epmapreduce!(...)`
+# declares the global `x` before the right-hand side runs, and evaluating `x` throws until it is assigned.
 assigned_names_of_main() = filter(name->isdefined(Main, name), names(Main; imported=true))
 
 function load_modules_on_new_workers(pid)
@@ -457,7 +455,16 @@ struct TimeoutException <: Exception
     elapsed::Float64
 end
 
-maximum_task_time(tsk_times, tsk_count, timeout_multiplier) = length(tsk_times) > max(0, floor(Int, 0.3*tsk_count)) ? median(tsk_times)*timeout_multiplier : Inf
+#=
+Removing a checkpoint usually takes a fraction of a second, which `remotecall_wait_timeout` times as a second, so it
+would time out after `timeout_multiplier` seconds. But it can take longer, for example when the storage throttles
+requests and its client retries with a backoff, and a removal that times out costs its worker, which is taken to be
+bad. So every call timed with `maximum_task_time`, such as saving, merging or removing checkpoints, is given at least a
+minute.
+=#
+const RM_CHECKPOINT_MIN_TIMEOUT = 60.0
+
+maximum_task_time(tsk_times, tsk_count, timeout_multiplier) = length(tsk_times) > max(0, floor(Int, 0.3*tsk_count)) ? max(median(tsk_times)*timeout_multiplier, RM_CHECKPOINT_MIN_TIMEOUT) : Inf
 
 struct PreemptException <: Exception end
 
@@ -499,12 +506,14 @@ function default_threadpool_checkpoint_call(preempt_channel_future, checkpoint_t
 end
 
 #=
-Wait for the task `t`, waking up as soon as it is done.  `check()` is called first, and then at least once a second
-while `t` runs, for example to throw on a timeout.  Waiting with `sleep(1)` instead added up to a second to every
+Wait for the task `t`, waking up as soon as it is done. `check()` is called first, and then at least once a second
+while `t` runs, for example to throw on a timeout. Waiting with `sleep(1)` instead added up to a second to every
 remote call.
 =#
 function wait_for(check, t::Task)
     done = Threads.Event(true)
+    # wake up as soon as `t` is done; if `t` failed, `wait(t)` throws its exception, which is ignored here, since the
+    # caller rethrows it with `fetch(t)`
     @async begin
         try
             wait(t)
@@ -512,14 +521,16 @@ function wait_for(check, t::Task)
         end
         notify(done)
     end
-    while !istaskdone(t)
-        check()
-        timer = Timer(_->notify(done), 1)
-        try
+    # and once a second, to call `check()`: one repeating timer per wait, rather than a new timer every second. It is
+    # closed however the loop ends, including when `check()` throws, since it would keep running otherwise.
+    timer = Timer(_->notify(done), 1; interval=1)
+    try
+        while !istaskdone(t)
+            check()
             wait(done)
-        finally
-            close(timer)
         end
+    finally
+        close(timer)
     end
     nothing
 end
@@ -536,10 +547,10 @@ function sleep_or_wakeup(event, seconds)
 end
 
 #=
-Timeouts are multiples of the median time of earlier calls (see `maximum_task_time` and `robust_average`).  When calls
-were polled once a second, their times were rounded up to whole seconds, and were at least a second.  Keep recording
-them that way, so that timeouts stay as they were: a task that takes 1.2 s is timed at 2 s, so that, with the default
-multiplier of 5, it times out after 10 s and not after 6 s, which the first task on a new worker can take.
+Record the time of a call rounded up to whole seconds, and at least a second, as when calls were polled once a second.
+Timeouts are multiples of the median time of earlier calls (see `maximum_task_time` and `robust_average`), so this keeps
+them as they were: with the default multiplier of 5, a map task that takes 0.2 s still times out after 5 s rather than
+after 1 s, and one that takes 1.2 s after 10 s rather than 6 s, which the first task on a new worker can take.
 =#
 record_time!(tsk_times, tic) = isa(tsk_times, AbstractArray) && push!(tsk_times, max(ceil(time() - tic), 1.0))
 
@@ -555,24 +566,6 @@ end
 Base.size(t::PartTimes) = size(t.times)
 Base.getindex(t::PartTimes, i::Int) = t.times[i]
 Base.push!(t::PartTimes, time) = t
-
-#=
-The times of earlier calls, as seen by a call that must not time out in less than `timeout` seconds, with a timeout of
-`timeout_multiplier` times their median (see `maximum_task_time`).  Removing a checkpoint usually takes a fraction of a
-second, so it would time out after a few seconds, which it can take when the storage service throttles requests, as
-AzStorage then retries with a backoff; and a call that times out has its worker marked as bad, and removed.
-=#
-struct TimesAtLeast <: AbstractVector{Float64}
-    times::Vector{Float64}
-    floor::Float64
-end
-TimesAtLeast(times, timeout, timeout_multiplier) = TimesAtLeast(times, timeout/timeout_multiplier)
-Base.size(t::TimesAtLeast) = size(t.times)
-Base.getindex(t::TimesAtLeast, i::Int) = max(t.times[i], t.floor)
-Base.push!(t::TimesAtLeast, time) = (push!(t.times, time); t)
-
-# removing a checkpoint does not time out in less than a minute (see `TimesAtLeast`)
-const RM_CHECKPOINT_MIN_TIMEOUT = 60.0
 
 function remotecall_wait_timeout(tsk_times, tsk_count, timeout_multiplier, preempt_channel_future, checkpoint_task, restart_task, tsk, f, pid, args...; kwargs...)
     t = @async remotecall_wait(default_threadpool_checkpoint_call, pid, preempt_channel_future, checkpoint_task, restart_task, tsk, f, args...; kwargs...)
@@ -1136,6 +1129,18 @@ function trim_worker_groups(groups::AbstractDict, minworkers::Integer, retiring=
     sort!(rm_pids)
 end
 
+# Has the worker `pid` joined the cluster? Distributed lists a worker in `workers()` as soon as the master is connected
+# to it, but only sends it the cluster cookie once the master is connected to the workers with lower pids too, for
+# example to workers of the same `addprocs` call that are slower to start. A message that reaches the worker before the
+# cookie is taken for an invalid cookie: the worker drops the connection and never joins, and its `addprocs` call fails,
+# possibly only after `JULIA_WORKER_TIMEOUT`. The master records the Julia version of a worker once it has joined.
+function has_joined(pid)
+    w = get(Distributed.map_pid_wrkr, pid, nothing)
+    w isa Distributed.Worker || return w !== nothing
+    hasfield(Distributed.Worker, :version) || return true # a Distributed that does not record it: do not wait
+    isdefined(w, :version) && w.version !== nothing
+end
+
 function loop(eloop::ElasticLoop, journal, journal_task_callback, tsk_map, tsk_reduce)
     polling_interval = parse(Int, get(ENV, "SCHEDULERS_POLLING_INTERVAL", "1"))
     addrmprocs_timeout = parse(Int, get(ENV, "SCHEDULERS_ADDRMPROCS_TIMEOUT", "60"))
@@ -1301,11 +1306,13 @@ function loop(eloop::ElasticLoop, journal, journal_task_callback, tsk_map, tsk_r
             _epmap_minworkers = _epmap_maxworkers
         end
 
-        uninitialized_pids = filter(pid->(pid ∉ initializing_pids && pid ∉ eloop.initialized_pids && pid ∉ eloop.removed_pids), workers())
+        uninitialized_pids = filter(pid->(pid ∉ initializing_pids && pid ∉ eloop.initialized_pids && pid ∉ bad_pids && pid ∉ eloop.removed_pids), workers())
 
         for uninitialized_pid in uninitialized_pids
             if !haskey(Distributed.map_pid_wrkr, uninitialized_pid)
                 @warn "worker with pid=$uninitialized_pid is not registered"
+            elseif !has_joined(uninitialized_pid)
+                push!(loop_log_cache, "waiting for $uninitialized_pid to join the cluster before initializing it")
             else
                 wrkrs[uninitialized_pid] = Distributed.map_pid_wrkr[uninitialized_pid]
                 push!(initializing_pids, uninitialized_pid)
@@ -1949,7 +1956,7 @@ and `epmap_kwargs` are as follows.
 * `zeros = ()->zeros(eltype(result), size(result))` the method used to initialize partial reductions, called on a worker once it has a task
 * `retries=0` number of times to retry a task on a given machine before removing that machine from the cluster
 * `maxerrors=Inf` the maximum number of errors before we give-up and exit
-* `timeout_multiplier=5` if any (miscellaneous) task takes `timeout_multiplier` longer than the median (miscellaneous) task time, then abort that task; removing a checkpoint is given at least a minute
+* `timeout_multiplier=5` if any (miscellaneous) task takes `timeout_multiplier` longer than the median (miscellaneous) task time, and longer than a minute, then abort that task
 * `timeout_function_multiplier=5` if any (actual) task takes `timeout_function_multiplier` longer than the (robust) median (actual) task time, then abort that task; initializing the partial reduction of a worker (`zeros`, or loading its last checkpoint) is not part of the time of a task: it times out like saving a checkpoint, but not in less than a minute
 * `null_tsk_runtime_threshold=0` the maximum duration (in seconds) for a task to be considered insignificant or ‘null’ and thus not included in the timeout measurement.
 * `skip_tsk_tol_ratio=0` the ratio of the total number of tasks that can be skipped
@@ -2135,9 +2142,6 @@ function new_localresult(options, checkpoint, pid, ::Type{T}) where {T}
     end
 end
 
-# making a local result does not time out in less than a minute (see `prepare_localresult!`)
-const LOCALRESULT_MIN_TIMEOUT = 60.0
-
 #=
 Make the local result of the map worker `pid`, which has a task, unless it has one, and wait until it is ready.  It is
 only made once the worker has a task: workers are given to the map whenever tasks are left, and most find none, for
@@ -2155,7 +2159,7 @@ function prepare_localresult!(localresults, pid, checkpoint, checkpoint_times, t
     t = @async wait(localresults[pid])
     tic = time()
     wait_for(t) do
-        if time() - tic > maximum_task_time(TimesAtLeast(checkpoint_times, LOCALRESULT_MIN_TIMEOUT, options.timeout_multiplier), tsk_count, options.timeout_multiplier)
+        if time() - tic > maximum_task_time(checkpoint_times, tsk_count, options.timeout_multiplier)
             throw(TimeoutException(pid, time() - tic))
         end
     end
@@ -2382,9 +2386,8 @@ function epmapreduce_map(f, results::T, epmap_eloop, epmap_journal, options, arg
                 try
                     if old_checkpoint !== nothing
                         journal_start!(epmap_journal; stage="rmcheckpoints", tsk, pid, hostname)
-                        rm_times_atleast = TimesAtLeast(rm_times, RM_CHECKPOINT_MIN_TIMEOUT, options.timeout_multiplier)
-                        @debug "deleting old checkpoint, pid=$pid, tsk=$tsk, tsk_count=$(epmap_eloop.tsk_count), length(rm_times)=$(length(rm_times)), options.timeout_multiplier=$(options.timeout_multiplier), maximum_task_time=$(maximum_task_time(rm_times_atleast, epmap_eloop.tsk_count, options.timeout_multiplier))"
-                        options.keepcheckpoints || remotecall_wait_timeout(rm_times_atleast, epmap_eloop.tsk_count, options.timeout_multiplier, nothing, tsk->nothing, tsk->nothing, 0, options.rm_checkpoint, pid, old_checkpoint)
+                        @debug "deleting old checkpoint, pid=$pid, tsk=$tsk, tsk_count=$(epmap_eloop.tsk_count), length(rm_times)=$(length(rm_times)), options.timeout_multiplier=$(options.timeout_multiplier), maximum_task_time=$(maximum_task_time(rm_times, epmap_eloop.tsk_count, options.timeout_multiplier))"
+                        options.keepcheckpoints || remotecall_wait_timeout(rm_times, epmap_eloop.tsk_count, options.timeout_multiplier, nothing, tsk->nothing, tsk->nothing, 0, options.rm_checkpoint, pid, old_checkpoint)
                         @debug "...done deleting old checkpoint, pid=$pid, tsk=$tsk"
                         journal_stop!(epmap_journal; stage="rmcheckpoint", tsk, pid, fault=false)
                     end
@@ -2475,7 +2478,7 @@ function epmapreduce_reduce!(result::T, epmap_eloop, epmap_journal, options) whe
                 @debug "removing checkpoint $i, pid=$pid" checkpoint
                 journal_start!(epmap_journal; stage="reduce", tsk=0, pid, hostname)
                 # We don't have a good way for estimating the number of deletion tasks (due to the dynamic nature of the resources), so we choose an arbibrary number (10).
-                remotecall_wait_timeout(TimesAtLeast(rm_times, RM_CHECKPOINT_MIN_TIMEOUT, options.timeout_multiplier), 10, options.timeout_multiplier, nothing, tsk->nothing, tsk->nothing, 0, options.rm_checkpoint, pid, checkpoint)
+                remotecall_wait_timeout(rm_times, 10, options.timeout_multiplier, nothing, tsk->nothing, tsk->nothing, 0, options.rm_checkpoint, pid, checkpoint)
                 journal_stop!(epmap_journal; stage="reduce", tsk=0, pid, fault=false)
                 @debug "removed checkpoint $i, pid=$pid, rm_times_length=$(length(rm_times)), rm_times_extrema=$(length(rm_times) > 0 ? extrema(rm_times) : (0.0,0.0))" checkpoint
             catch e
