@@ -309,16 +309,53 @@ function default_threadpool_checkpoint_call(preempt_channel_future, checkpoint_t
     fetch(t)
 end
 
+#=
+Wait for the task `t`, waking up as soon as it is done. `check()` is called first, and then at least once a second
+while `t` runs, for example to throw on a timeout. Waiting with `sleep(1)` instead added up to a second to every
+remote call.
+=#
+function wait_for(check, t::Task)
+    done = Threads.Event(true)
+    # wake up as soon as `t` is done; if `t` failed, `wait(t)` throws its exception, which is ignored here, since the
+    # caller rethrows it with `fetch(t)`
+    @async begin
+        try
+            wait(t)
+        catch
+        end
+        notify(done)
+    end
+    # and once a second, to call `check()`: one repeating timer per wait, rather than a new timer every second. It is
+    # closed however the loop ends, including when `check()` throws, since it would keep running otherwise.
+    timer = Timer(_->notify(done), 1; interval=1)
+    try
+        while !istaskdone(t)
+            check()
+            wait(done)
+        end
+    finally
+        close(timer)
+    end
+    nothing
+end
+
+#=
+Record the time of a call rounded up to whole seconds, and at least a second, as when calls were polled once a second.
+Timeouts are multiples of the median time of earlier calls (see `maximum_task_time` and `robust_average`), so this keeps
+them as they were: with the default multiplier of 5, a map task that takes 0.2 s still times out after 5 s rather than
+after 1 s, and one that takes 1.2 s after 10 s rather than 6 s, which the first task on a new worker can take.
+=#
+record_time!(tsk_times, tic) = isa(tsk_times, AbstractArray) && push!(tsk_times, max(ceil(time() - tic), 1.0))
+
 function remotecall_wait_timeout(tsk_times, tsk_count, timeout_multiplier, preempt_channel_future, checkpoint_task, restart_task, tsk, f, pid, args...; kwargs...)
     t = @async remotecall_wait(default_threadpool_checkpoint_call, pid, preempt_channel_future, checkpoint_task, restart_task, tsk, f, args...; kwargs...)
     tic = time()
-    while !istaskdone(t)
+    wait_for(t) do
         if time() - tic > maximum_task_time(tsk_times, tsk_count, timeout_multiplier)
             throw(TimeoutException(pid, time() - tic))
         end
-        sleep(1)
     end
-    isa(tsk_times, AbstractArray) && push!(tsk_times, time() - tic)
+    record_time!(tsk_times, tic)
     if istaskfailed(t)
         fetch(t)
     end
@@ -328,13 +365,12 @@ end
 function remotecall_fetch_timeout(tsk_times, tsk_count, timeout_multiplier, preempt_channel_future, checkpoint_task, restart_task, tsk, f, pid, args...; kwargs...)
     t = @async remotecall_fetch(default_threadpool_checkpoint_call, pid, preempt_channel_future, checkpoint_task, restart_task, tsk, f, args...; kwargs...)
     tic = time()
-    while !istaskdone(t)
+    wait_for(t) do
         if time() - tic > maximum_task_time(tsk_times, tsk_count, timeout_multiplier)
             throw(TimeoutException(pid, time() - tic))
         end
-        sleep(1)
     end
-    isa(tsk_times, AbstractArray) && push!(tsk_times, time() - tic)
+    record_time!(tsk_times, tic)
     fetch(t)
 end
 
@@ -391,7 +427,7 @@ function remotecall_func_wait_timeout(tsk_times, eloop, options, preempt_channel
     t = @async remotecall_wait(default_threadpool_checkpoint_call, pid, preempt_channel_future, checkpoint_task, restart_task, tsk, f, args...; kwargs...)
     tic = time()
     tic_report = time()
-    while !istaskdone(t)
+    wait_for(t) do
         report = false
         if time() - tic_report > 600
             report = true
@@ -405,9 +441,8 @@ function remotecall_func_wait_timeout(tsk_times, eloop, options, preempt_channel
         end
         # without skipping, a task cut by the grace period would only run again
         (timeout === :function || (timeout === :grace && options.skip_tasks_that_timeout)) && throw(TimeoutException(pid, time() - tic))
-        sleep(1)
     end
-    isa(tsk_times, AbstractArray) && push!(tsk_times, time() - tic)
+    record_time!(tsk_times, tic)
     if istaskfailed(t)
         fetch(t)
     end

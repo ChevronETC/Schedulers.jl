@@ -1136,6 +1136,40 @@ end
     rm(tmpdir; recursive=true, force=true)
 end
 
+@testset "remote calls return as soon as they finish" begin
+    safe_addprocs(1)
+    @everywhere using Distributed, Schedulers
+    pid = workers()[1]
+    # a map task times out after timeout_function_multiplier times the median time of the earlier tasks
+    options = SchedulerOptions(; timeout_function_multiplier=2)
+    eloop = Schedulers.ElasticLoop(Nothing, 1:4, options; isreduce=false)
+    call_wait(f, times=Float64[]) = Schedulers.remotecall_wait_timeout(times, 1, 5.0, nothing, tsk->nothing, tsk->nothing, 0, f, pid)
+    call_fetch(f) = Schedulers.remotecall_fetch_timeout(60, 1, 1, nothing, tsk->nothing, tsk->nothing, 0, f, pid)
+    call_task(f, times=Float64[]) = Schedulers.remotecall_func_wait_timeout(times, eloop, options, nothing, tsk->nothing, tsk->nothing, 1, f, pid)
+    call_wait(()->nothing); call_fetch(gethostname); call_task(()->nothing) # compile
+    # the fastest of a few calls, so that an occasional pause (for example for garbage collection) does not count;
+    # waiting with sleep(1) made every call take at least a second
+    fastest(f) = minimum(_->@elapsed(f()), 1:3)
+
+    @test fastest(()->call_wait(()->nothing)) < 0.5   # saving, merging or removing checkpoints
+    @test fastest(()->call_fetch(gethostname)) < 0.5  # looking up the hostname of a worker
+    @test fastest(()->call_task(()->nothing)) < 0.5   # running a map task
+    # failures are reported right away too
+    @test fastest(()->try call_wait(()->error("expected error")) catch end) < 0.5
+    # and timeouts still apply: here after 2 times the median of the earlier task times, 1 second
+    t = @elapsed @test_throws Schedulers.TimeoutException call_task(()->sleep(10), [1.0, 1.0])
+    @test 2 <= t < 4
+    # times are recorded in whole seconds, rounded up, and at least a second, as when calls were polled once a second,
+    # so that the timeouts that are based on them stay as they were
+    task_times, rm_times = Float64[], Float64[]
+    call_task(()->nothing, task_times)
+    call_task(()->sleep(1.2), task_times)
+    call_wait(()->nothing, rm_times)
+    @test task_times == [1.0, 2.0]
+    @test rm_times == [1.0]
+    rmprocs(workers())
+end
+
 @testset "copy SchedulerOptions" begin
     options = SchedulerOptions()
     _options = copy(options)
@@ -1234,7 +1268,9 @@ end
 
     @test 1 ∈ tsks
     @test 12 ∈ tsks
-    @test length(tsks) > 2
+    # besides the slow tasks, only tasks after 12 can be skipped: those that are still running, or not started yet, when
+    # the grace period ends, and whether there are any depends on timing
+    @test all(tsk->tsk ∈ (1, 12) || tsk > 12, tsks)
     @test g == ones(size(g)) .* (sum([1 : 22;]) - sum(tsks)) * 2
 end
 
